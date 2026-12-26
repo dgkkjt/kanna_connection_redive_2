@@ -91,6 +91,16 @@ class SQALA:
                 if column not in columns:
                     await conn.execute(text(statement))
 
+            # create_all skips existing tables, including newly declared indexes.
+            # Upgrade existing local SQLite databases as well as new installs.
+            for model in (Account, RecordDao, NoticeCache, ClanBattleMember):
+                for index in model.__table__.indexes:
+                    await conn.run_sync(
+                        lambda connection, index=index: index.create(
+                            connection, checkfirst=True
+                        )
+                    )
+
     # 账号部分
     async def query_account(self, user_id: int) -> List[Account]:
         async with self.async_session() as session:

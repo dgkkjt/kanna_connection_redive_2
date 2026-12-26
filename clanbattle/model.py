@@ -1,8 +1,7 @@
 import asyncio
-import contextlib
 import time
 from time import time as unix_time
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, List
 
@@ -21,9 +20,9 @@ from ..client.response import (
     ClanBattleTopResponse,
 )
 from ..database.dal import pcr_sqla
-from ..database.models import RecordDao
+from ..database.models import Account, RecordDao
 from ..errorclass import CancelledError
-from ..login import run_group
+from ..login import query, run_group
 from ..util.task_pool import PoolBase, PrioritizedQueryItemBase
 from ..util.tools import anywhere_send
 from ..util.auto_boss import clan_boss_info
@@ -32,8 +31,6 @@ from .damage_correction import DamageCorrectionTracker, history_key
 from .entry_tracker import EntryTracker
 from .reconciliation import damage_reconciler
 from ..database.reconciliation import encode
-
-from traceback import format_exc
 
 
 def estimate_carry_seconds(hp, raw_damage, start_time, battle_time):
@@ -64,46 +61,47 @@ class ClanBattle:
         self.dao_update_time = 0  # 网页端更新标记
         self.damage_correction = DamageCorrectionTracker()
         self.entry_lock = CrossLoopLock()
+        self.pending_reports = {}
         self.entries = EntryTracker('')
         self.saved_entry_state = self.entries.dump()
 
-    async def init(self, client: BaseClient, user_id: int, bot_id: int):
+    async def init(self, client: BaseClient, user_id: int, bot_id: int) -> ClanBattleTopResponse:
         self.loop_num += 1
         self.client = client
         self.bot_id = bot_id
         self.user_id = user_id
-        for _ in range(3):
-            with contextlib.suppress(Exception):
+        for attempt in range(4):
+            try:
                 home_index = await self.client.home_index()
                 self.clan_id = home_index.user_clan.clan_id
                 self.coin = await self.get_coin()
                 clan_battle_top = await self.get_clanbattle_top()
                 break
-        else:
-            home_index = await self.client.home_index()
-            self.clan_id = home_index.user_clan.clan_id
-            self.coin = await self.get_coin()
-            clan_battle_top = await self.get_clanbattle_top()
+            except Exception:
+                if attempt == 3:
+                    raise
 
         self.clan_battle_id = clan_battle_top.clan_battle_id
         self.battle_period = clan_battle_top.period
-        async with self.entry_lock:
-            self.saved_entry_state = await pcr_sqla.get_battle_entries(self.group_id)
-            self.entries = EntryTracker(
-                f'{self.clan_id}:{self.clan_battle_id}',
-                self.saved_entry_state,
-            )
-            for history in sorted(clan_battle_top.damage_history or [], key=lambda h: h.create_time):
-                self.entries.settle(history)
-            await self.save_entries_if_changed()
         self.clan_name = clan_battle_top.user_clan.clan_name
         self.lap_num = clan_battle_top.lap_num
         self.period = clan_boss_info.lap2stage(self.lap_num)
-        self.refresh_latest_time(clan_battle_top)
         self.damage_correction.reset(clan_battle_top)
-        await damage_reconciler.register(self, clan_battle_top)
         self.members: Dict[int, str] = await self.all_member()
         self.dao_update_time = int(time.time())
+        return clan_battle_top
+
+    async def restore_entries(self, clan_battle_top):
+        self.saved_entry_state = await pcr_sqla.get_battle_entries(self.group_id)
+        self.entries = EntryTracker(
+            f'{self.clan_id}:{self.clan_battle_id}',
+            self.saved_entry_state,
+        )
+        for boss in clan_battle_top.boss_info or []:
+            self.entries.sync_boss(boss)
+        for history in sorted(clan_battle_top.damage_history or [], key=lambda h: h.create_time):
+            self.entries.settle(history)
+        await self.save_entries_if_changed()
 
     async def get_coin(self) -> int:
         load_index: LoadIndexResponse = await self.client.load_index()
@@ -138,45 +136,48 @@ class ClanBattle:
         return response
 
     async def add_record(self, loop_num: int):
-        log_list: List[BattleInfo] = []
-        dao_list = []
-        timings = {}
-        with contextlib.suppress(Exception):
-            # 故意不重试，这循环极端情况下运行10分钟也正常，不如报错趁早退出，下次再来
-            log_temp = await self.get_battle_log(1)  # 获取最大页数
-            if not log_temp.battle_list:
-                return timings  # 数据空
+        # Only match attacks observed since this monitor started. Details can
+        # arrive later, including after a newer attack has already been saved.
+        pending = self.pending_reports
+        if not pending:
+            return {}
+        first = await self.get_battle_log(1)
+        oldest = min(key[3] for key in pending)
+        matched = defaultdict(dict)
+        for page in range(first.max_page or 1, 0, -1):
+            if loop_num != self.loop_num:
+                raise CancelledError
+            log = first if page == 1 else await self.get_battle_log(page)
+            if not log.battle_list:
+                break
+            for hit in log.battle_list:
+                key = (hit.target_viewer_id, hit.lap_num, hit.order_num, hit.battle_end_time)
+                if key in pending:
+                    matched[key][hit.battle_log_id] = hit
+            if min(hit.battle_end_time for hit in log.battle_list) < oldest:
+                break
 
-            latest_time = await pcr_sqla.get_latest_time(self.group_id)
-            existing_keys = await pcr_sqla.get_record_keys_at(self.group_id, latest_time)
-            for page in range(log_temp.max_page, 0, -1):
-                log = await self.get_battle_log(page)
-                if not log.battle_list:
-                    continue
-                if log.battle_list[-1].battle_end_time < latest_time:
-                    break
-                log_list += log.battle_list[::-1]
-            key_counts = Counter(
-                (r.target_viewer_id, r.lap_num, r.order_num, r.battle_end_time)
-                for r in log_list
-            )
-            self.damage_correction.invalidate_keys(
-                {key for key, count in key_counts.items() if count > 1}
-            )
-            for record in log_list[::-1]:
+        ambiguous = {key for key, hits in matched.items() if len(hits) > 1}
+        if ambiguous:
+            self.damage_correction.invalidate_keys(ambiguous)
+        rows, timings = [], {}
+        for key in sorted(matched, key=lambda k: k[3]):
+            for hit in matched[key].values():
                 if loop_num != self.loop_num:
                     raise CancelledError
-                time = record.battle_end_time
-                key = (record.target_viewer_id, record.lap_num, record.order_num, time)
-                if time >= latest_time and key not in existing_keys:
-                    record_dao = await self.general_single_record(
-                        record, time, allow_damage_correction=key_counts[key] == 1
-                    )
-                    dao_list.append(record_dao)
-                    if key_counts[key] == 1:
-                        timings[key] = (record_dao.remain_time, record_dao.battle_time, record.total_damage)
-        if dao_list:
-            await pcr_sqla.add_record(dao_list)
+                row = await self.general_single_record(hit, hit.battle_end_time, key not in ambiguous)
+                if key not in ambiguous:
+                    if pending[key].kill:
+                        row.flag = 1
+                    timings[key] = (row.remain_time, row.battle_time, hit.total_damage)
+                rows.append(row)
+        if loop_num != self.loop_num:
+            raise CancelledError
+        if rows:
+            await pcr_sqla.add_record(rows)
+            for key in matched:
+                del pending[key]
+            self.dao_update_time = max(int(time.time()), self.dao_update_time + 1)
         return timings
 
     async def general_single_record(
@@ -287,9 +288,11 @@ class ClanBattle:
                 or current_boss.lap_num != boss.lap_num
             ):
                 change = True
-                boss.refresh(current_boss.current_hp, current_boss.lap_num,
-                             current_boss.order_num, current_boss.max_hp)
-            if fighter_num := await self.refresh_fighter_num(
+                async with self.entry_lock:
+                    self.entries.sync_boss(current_boss)
+                    boss.refresh(current_boss.current_hp, current_boss.lap_num,
+                                 current_boss.order_num, current_boss.max_hp)
+            if await self.refresh_fighter_num(
                 current_boss.lap_num, current_boss.order_num
             ):
                 self.notice_fighter.append(self.entries.describe(i + 1, int(time.time())))
@@ -305,16 +308,25 @@ class ClanBattle:
             else:
                 self.saved_entry_state = state
 
-    async def record_change(self, clan_battle_top: ClanBattleTopResponse) -> bool:
+    async def record_change(self, clan_battle_top: ClanBattleTopResponse, loop_num=None) -> bool:
         """Return whether this poll already fetched detailed reports for carryover."""
-        loop_num = self.loop_num
+        if loop_num is None:
+            loop_num = self.loop_num
         async with self.entry_lock:
+            if loop_num != self.loop_num:
+                raise CancelledError
             for history in sorted(clan_battle_top.damage_history or [], key=lambda h: h.create_time):
                 self.entries.settle(history)
             await self.save_entries_if_changed()
             for order, boss in enumerate(self.boss, 1):
                 boss.fighter_num = len(self.entries.bosses.get(str(order), {}).get('entries', []))
+        if loop_num != self.loop_num:
+            raise CancelledError
         histories = self.damage_correction.update(clan_battle_top)
+        visible = {history_key(h) for h in clan_battle_top.damage_history or []}
+        if visible:
+            self.pending_reports = {k: h for k, h in self.pending_reports.items() if k in visible}
+        self.pending_reports.update((history_key(h), h) for h in histories)
         await damage_reconciler.observe(self, clan_battle_top, histories)
         needs_timing = any(h.kill and self.damage_correction.cap_for(history_key(h)) is not None for h in histories)
         timings = {}
@@ -349,8 +361,8 @@ class ClanBattle:
                     self.notice_tree.append(offtree_text)
                 await self.notice_text(history.order_num, 0, NoticeType.apply.value)
 
-        self.dao_update_time = int(time.time())
-        self.refresh_latest_time(clan_battle_top)
+        if histories:
+            self.dao_update_time = max(int(time.time()), self.dao_update_time + 1)
         return needs_timing
 
     async def reconcile_damage(self):
@@ -368,13 +380,6 @@ class ClanBattle:
     async def all_member(self):
         clan = await self.client.clan_info(self.clan_id)
         return {player.viewer_id: player.name for player in clan.clan.members}
-
-    def refresh_latest_time(self, clan_battle_top: ClanBattleTopResponse) -> int:
-        self.latest_time = (
-            clan_battle_top.damage_history[0].create_time
-            if clan_battle_top.damage_history
-            else 0
-        )
 
     def general_boss(self) -> str:
         return (
@@ -423,110 +428,121 @@ class PrioritizedQueryItem(PrioritizedQueryItemBase):
 
 
 class ClanBattlePool(PoolBase):
+    def __init__(self, max_num: int) -> None:
+        super().__init__(max_num)
+        self.monitors: Dict[int, ClanBattle] = {}
+        self.monitor_locks = defaultdict(asyncio.Lock)
+
+    async def start_monitor(self, group_id: int, account: Account, bot_id: int) -> int:
+        async with self.monitor_locks[group_id]:
+            current = self.monitors.get(group_id)
+            monitor = ClanBattle(group_id)
+            if current:
+                monitor.loop_num = current.loop_num
+
+            async def initialize(force: bool):
+                client = await query(account, force)
+                return await monitor.init(client, account.user_id, bot_id)
+
+            try:
+                top = await asyncio.wait_for(initialize(False), 45)
+            except Exception:
+                top = await asyncio.wait_for(initialize(True), 45)
+            # Serialize the handover with the previous monitor's SL and timer writes.
+            if current:
+                monitor.entry_lock = current.entry_lock
+            async with monitor.entry_lock:
+                await monitor.restore_entries(top)
+                await damage_reconciler.register(monitor, top)
+                if current:
+                    current.loop_num += 1
+                    current.loop_check = 0
+                self.monitors[group_id] = monitor
+            monitor.loop_check = time.time()
+            run_group[group_id] = bot_id
+            await self.add_task(
+                PrioritizedQueryItem(data=ClanbattleItem(monitor, monitor.loop_num))
+            )
+            return monitor.loop_num
+
+    async def stop_monitor(self, group_id: int, owner_id=None, *, expected=None) -> bool:
+        async with self.monitor_locks[group_id]:
+            current = self.monitors.get(group_id)
+            if not current or not current.loop_check:
+                return False
+            if expected is not None and expected is not current:
+                return False
+            if owner_id is not None and owner_id != current.user_id:
+                raise PermissionError
+            current.loop_num += 1
+            current.loop_check = 0
+            current.dao_update_time = max(int(time.time()), current.dao_update_time + 1)
+            if run_group.get(group_id) == current.bot_id:
+                run_group.pop(group_id, None)
+            return True
+
     async def do_single(self, item: PrioritizedQueryItem):
-        clan_info: ClanBattle = item.data.clan_info
-        loop_num: int = item.data.loop_num
-        async with ClanbattleHandle(clan_info, loop_num):
-            if loop_num != clan_info.loop_num:
-                raise CancelledError
-
-            clan_info.loop_check = time.time()
-
-            # 初始化
-            clan_battle_top = await clan_info.get_clanbattle_top()
-            clan_info.lap_num = clan_battle_top.lap_num
-            clan_info.rank = clan_battle_top.period_rank
-
-            # 换面提醒
-            if clan_battle_top.lap_num:  # 有时候网络不好这个就直接是none了
-                if clan_info.period < (
-                    temp := clan_boss_info.lap2stage(clan_battle_top.lap_num)
-                ):
-                    await anywhere_send(
-                        f"会战阶段从{clan_info.period}面到了{temp}面，请注意轴的切换喵",
-                        clan_info.group_id,
-                        clan_info.bot_id,
-                    )
-                    clan_info.period = temp
-
-                    # 刷新状态，提醒预约
-            await clan_info.refresh_boss(clan_battle_top)
-            await clan_info.send_notice(
-                [NoticeType.subscribe.value, NoticeType.fighter.value]
-            )
-
-            # Damage histories can change even when a snapshot's HP does not.
-            if loop_num != clan_info.loop_num:
-                raise CancelledError
-            reports_fetched = await clan_info.record_change(clan_battle_top)
-            await clan_info.send_notice(
-                [NoticeType.dao.value, NoticeType.tree.value]
-            )
-            if not reports_fetched:
-                await clan_info.add_record(loop_num)
-            await clan_info.reconcile_damage()
+        clan_info = item.data.clan_info
+        loop_num = item.data.loop_num
+        if loop_num != clan_info.loop_num:
+            return
+        started_at = time.monotonic()
+        clan_info.loop_check = time.time()
+        try:
+            await self._poll(clan_info, loop_num)
             clan_info.error_count = 0
-        asyncio.create_task(
-            self.add_task(
-                PrioritizedQueryItem(data=ClanbattleItem(clan_info, loop_num)),
-                int(time.time() - clan_info.loop_check),
-                True,
-                f"会战群{str(clan_info.group_id)}",
+        except CancelledError:
+            return
+        except Exception as error:
+            if loop_num != clan_info.loop_num:
+                return
+            clan_info.error_count += 1
+            logger.warning(f"会战群{clan_info.group_id}轮询失败：{type(error).__name__}")
+            if not await check_client(clan_info.client):
+                if await self.stop_monitor(clan_info.group_id, expected=clan_info):
+                    await anywhere_send(
+                        "当前账号被顶号，出刀监控已退出", clan_info.group_id, clan_info.bot_id
+                    )
+        finally:
+            if loop_num == clan_info.loop_num:
+                elapsed = int(time.monotonic() - started_at)
+                asyncio.create_task(self._queue_next_round(item, elapsed))
+
+    async def _queue_next_round(self, item: PrioritizedQueryItem, elapsed: int):
+        clan_info = item.data.clan_info
+        await self.auto_sleep(elapsed, True, f"会战群{clan_info.group_id}")
+        if item.data.loop_num == clan_info.loop_num:
+            await self.add_task(item)
+
+    async def _poll(self, clan_info: ClanBattle, loop_num: int):
+        clan_battle_top = await clan_info.get_clanbattle_top()
+        if loop_num != clan_info.loop_num:
+            raise CancelledError
+        clan_info.lap_num = clan_battle_top.lap_num
+        clan_info.rank = clan_battle_top.period_rank
+
+        lap = clan_battle_top.lap_num
+        if lap and clan_info.period < (stage := clan_boss_info.lap2stage(lap)):
+            await anywhere_send(
+                f"会战阶段从{clan_info.period}面到了{stage}面，请注意轴的切换喵",
+                clan_info.group_id,
+                clan_info.bot_id,
             )
+            clan_info.period = stage
+
+        await clan_info.refresh_boss(clan_battle_top)
+        if loop_num != clan_info.loop_num:
+            raise CancelledError
+        await clan_info.send_notice(
+            [NoticeType.subscribe.value, NoticeType.fighter.value]
         )
-
-
-class ClanbattleHandle:
-    def __init__(self, clan_info: ClanBattle, loop_num: int) -> None:
-        self.clan_info = clan_info
-        self.loop_num = loop_num
-
-    async def __aenter__(self):
-        run_group[self.clan_info.group_id] = self.clan_info.bot_id
-        self.clan_info.loop_check = time.time()
-        return self
-
-    async def __aexit__(self, exc_type, exc_value, traceback):
-        if exc_type is None:
-            return
-
-        self.clan_info.loop_check = 0
-        if self.clan_info.group_id in run_group:
-            del run_group[self.clan_info.group_id]
-
-        if self.loop_num != self.clan_info.loop_num:
-            self.clan_info.dao_update_time = int(time.time())
-            await anywhere_send(
-                f"#编号HN000{self.loop_num}监控已关闭",
-                self.clan_info.group_id,
-                self.clan_info.bot_id,
-            )
-            return
-
-        if not await check_client(self.clan_info.client):
-            self.clan_info.dao_update_time = int(time.time())
-            await anywhere_send(
-                "当前账号被顶号，出刀监控已退出",
-                self.clan_info.group_id,
-                self.clan_info.bot_id,
-            )
-            return
-
-        if self.clan_info.error_count > 3:
-            self.clan_info.error_count = 0
-            self.clan_info.dao_update_time = int(time.time())
-            await anywhere_send(
-                f"超过最大重试次数，出刀监控已退出,{exc_value}: {traceback}",
-                self.clan_info.group_id,
-                self.clan_info.bot_id,
-            )
-            return
-
-        logger.error(
-            f"公会战{self.clan_info.user_id}发生错误，{exc_value}: {traceback}"
-        )
-        print(format_exc())
-        self.clan_info.loop_check = time.time()
-        self.clan_info.error_count += 1
-        run_group[self.clan_info.group_id] = self.clan_info.bot_id
-        return True
+        # Damage histories can change even when a snapshot's HP does not.
+        fetched = await clan_info.record_change(clan_battle_top, loop_num)
+        if loop_num != clan_info.loop_num:
+            raise CancelledError
+        await clan_info.send_notice([NoticeType.dao.value, NoticeType.tree.value])
+        if loop_num != clan_info.loop_num:
+            raise CancelledError
+        if not fetched:
+            await clan_info.add_record(loop_num)
+        await clan_info.reconcile_damage()

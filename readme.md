@@ -67,7 +67,7 @@
 【查树】栞栞树上有几个人<br>
 【下树】寄，掉刀了<br>
 【挂树 + 数字】失误了, 寄<br>
-【sl】记录sl<br>
+【sl】记录 SL 并结束该 Boss 最早一条进刀计时。多个 Boss 同时有人进刀时，用 sl1～sl5 指定。进刀计时按群持久化，同一公会和会战重启监控后可恢复。战报只收录监控期间观察到的新出刀。<br>
 【sl?】栞栞今天有没有用过sl<br>
 【申请出刀 + 数字 + （留言） 】 申请打boss，boss死亡自动清空<br>
 【取消申请】 模拟10次挂10次，老子不打了</details>
@@ -151,7 +151,7 @@ BOSS：1-5，对应公会战的一至五王，可以‘123’或者‘12’,也�
 
 ## 🌐 网页端 WebUI
 
-网页端前端代码位于 [kanna_connection_webui](https://github.com/SonderXiaoming/kanna_connection_webui)。启用本插件后，后端会在 `WebSetting.api_host` 和 `WebSetting.api_port` 指定的地址启动 FastAPI；默认地址是 `127.0.0.1:12139`。前端页面、静态文件和对外访问入口需要另行部署。
+网页端前端代码位于 [kanna_connection_webui](https://github.com/SonderXiaoming/kanna_connection_webui)。启用本插件后，后端会在 `WebSetting.api_host` 和 `WebSetting.api_port` 指定的地址启动 FastAPI；默认地址是 `127.0.0.1:49173`。前端页面、静态文件和对外访问入口需要另行部署。
 
 网页端包含会战面板、通知与出刀记录、公会管理、BOX 与助战、竞技场中心，以及个人账号和通知设置。页面显示和可执行的操作会根据所在公会及账号权限变化。
 
@@ -173,7 +173,7 @@ BOSS：1-5，对应公会战的一至五王，可以‘123’或者‘12’,也�
 
 ### 部署前端
 
-1. 确认机器人已加载本插件，并在服务器本机访问 `http://127.0.0.1:12139/docs` 检查 API 是否启动。若修改了 `WebSetting.api_host` 或 `WebSetting.api_port`，使用修改后的地址。
+1. 确认机器人已加载本插件，并在服务器本机访问 `http://127.0.0.1:49173/docs` 检查 API 是否启动。若修改了 `WebSetting.api_host` 或 `WebSetting.api_port`，使用修改后的地址。
 2. 安装 Node.js 20 和 npm，构建网页静态文件：
 
    ```sh
@@ -185,18 +185,18 @@ BOSS：1-5，对应公会战的一至五王，可以‘123’或者‘12’,也�
 
    构建结果在 `dist/`。也可以从 [前端 Releases](https://github.com/SonderXiaoming/kanna_connection_webui/releases) 下载打包文件并解压，其中包含 `dist/`。
 
-3. 将 `dist/` 放在 Web 服务器上，参考前端仓库的 [Nginx 配置示例](https://github.com/SonderXiaoming/kanna_connection_webui/blob/main/deploy/nginx.conf.example)，把网页部署在 `/kanna_connection/`，并将 `/kanna_connection/api/` 反向代理到 `127.0.0.1:12139`。按实际情况修改静态文件目录、域名、端口和 HTTPS 配置。网页与 API 应使用同一站点；刷新 `/kanna_connection/home` 等子页面时要回退到 `index.html`。
+3. 将 `dist/` 放在 Web 服务器上，参考前端仓库的 [Nginx 配置示例](https://github.com/SonderXiaoming/kanna_connection_webui/blob/main/deploy/nginx.conf.example)，把网页部署在 `/kanna_connection/`，并将 `/kanna_connection/api/` 反向代理到 `127.0.0.1:49173`。按实际情况修改静态文件目录、域名、端口和 HTTPS 配置。网页与 API 应使用同一站点；刷新 `/kanna_connection/home` 等子页面时要回退到 `index.html`。
 4. 在本插件的 `setting.py` 中设置公开访问地址；例如：
 
    ```python
    class WebSetting(Enum):
        api_host = "127.0.0.1"
-       api_port = "12139"
+       api_port = "49173"
        cookie_secure = True
        web_public_url = "https://example.com/kanna_connection"
    ```
 
-   `web_public_url` 必须与实际网页地址一致，机器人生成的登录链接会使用它。上例启用了 HTTPS，因此 `cookie_secure` 为 `True`；若仅在 HTTP 环境测试，则设为 `False`。修改配置后重启机器人。不要将内部 API 端口 `12139` 直接暴露到公网。
+   `web_public_url` 必须与实际网页地址一致，机器人生成的登录链接会使用它。上例启用了 HTTPS，因此 `cookie_secure` 为 `True`；若仅在 HTTP 环境测试，则设为 `False`。修改配置后重启机器人。不要将内部 API 端口 `49173` 直接暴露到公网。
 
 ### 登录与使用
 
@@ -204,7 +204,7 @@ BOSS：1-5，对应公会战的一至五王，可以‘123’或者‘12’,也�
 - 如需密码登录，私聊发送 `设置网页密码 新密码`。网页密码需为 8 至 128 个字符。登录页填写 QQ 号和此网页密码，**不是 QQ 密码**。
 - 登录后从首页进入公会战、BOX／助战、竞技场及公会管理功能。涉及刷新 BOX、挂载助战等操作时，网页会提示确认游戏账号登录；这类操作可能使游戏客户端掉线。
 
-若页面能打开但登录或数据加载失败，先确认 `web_public_url`、`/kanna_connection/api/` 反向代理和后端 `12139` 端口是否一致。若只在刷新子页面时出现 404，检查 Nginx 的 `index.html` 回退规则。前端仓库的 [README](https://github.com/SonderXiaoming/kanna_connection_webui#readme) 有更完整的构建与发布说明。
+若页面能打开但登录或数据加载失败，先确认 `web_public_url`、`/kanna_connection/api/` 反向代理和后端 `49173` 端口是否一致。若只在刷新子页面时出现 404，检查 Nginx 的 `index.html` 回退规则。前端仓库的 [README](https://github.com/SonderXiaoming/kanna_connection_webui#readme) 有更完整的构建与发布说明。
 
 ---
 

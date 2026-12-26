@@ -473,6 +473,7 @@ class MonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         client_package.check_client = AsyncMock()
         login = types.ModuleType(PACKAGE + ".login")
         login.run_group = {}
+        login.query = AsyncMock()
         sys.modules[login.__name__] = login
         tools = types.ModuleType(PACKAGE + ".util.tools")
         tools.anywhere_send = AsyncMock()
@@ -513,6 +514,69 @@ class MonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved.correction_method, "snapshot")
         self.assertEqual(json.loads(saved.correction_evidence)["remaining_hp"], 185572608)
 
+    async def test_delayed_report_excludes_pre_monitor_attacks_and_retries_write(self):
+        module = self.monitor_module
+        clan = module.ClanBattle(1)
+        clan.clan_battle_id = 99
+        before = history(1, 300, 10)
+        after = history(2, 200, 20)
+        clan.damage_correction.reset(S(damage_history=[before], boss_info=[]))
+        top = S(damage_history=[after, before], boss_info=[])
+        old = report(1, 300, 10)
+        new = report(2, 200, 20)
+        page = S(max_page=1, battle_list=[old])
+        clan.get_battle_log = AsyncMock(return_value=page)
+        row = S(remain_time=90, battle_time=90)
+        clan.general_single_record = AsyncMock(return_value=row)
+        db = S(add_record=AsyncMock(side_effect=[OSError(), None]), save_battle_entries=AsyncMock())
+        with patch.object(module, "pcr_sqla", db), patch.object(module, "damage_reconciler", S(observe=AsyncMock())):
+            await clan.record_change(top)
+            self.assertEqual(await clan.add_record(0), {})
+            db.add_record.assert_not_awaited()
+            page.battle_list.append(new)
+            with self.assertRaises(OSError):
+                await clan.add_record(0)
+            await clan.record_change(top)
+            await clan.add_record(0)
+            self.assertEqual(await clan.add_record(0), {})
+        self.assertEqual(db.add_record.await_count, 2)
+        self.assertEqual(clan.get_battle_log.await_count, 3)
+        self.assertEqual([c.args[0] for c in clan.general_single_record.await_args_list], [new, new])
+        self.assertEqual(len(clan.notice_dao), 1)
+
+    async def test_monitor_replacement_rejects_stale_poll_and_restores_active_lap(self):
+        module = self.monitor_module
+        pool = module.ClanBattlePool(1)
+        old = module.ClanBattle(2)
+        old.loop_check = old.loop_num = 1
+        pool.monitors[2] = old
+        entries = module.EntryTracker("5:99")
+        entries.observe(1, 3, 1, 100)
+        entries.observe(2, 3, 1, 100)
+        top = S(boss_info=[S(order_num=1, lap_num=4, current_hp=100),
+                           S(order_num=2, lap_num=3, current_hp=100)], damage_history=[])
+        async def initialize(monitor, client, user_id, bot_id):
+            monitor.clan_id, monitor.clan_battle_id = 5, 99
+            monitor.user_id, monitor.bot_id = user_id, bot_id
+            monitor.loop_num += 1
+            return top
+        db = S(get_battle_entries=AsyncMock(return_value=entries.dump()), save_battle_entries=AsyncMock())
+        worker = S(register=AsyncMock())
+        with patch.object(module.ClanBattle, "init", initialize), patch.object(module, "pcr_sqla", db), \
+                patch.object(module, "damage_reconciler", worker), patch.object(module, "run_group", {}):
+            self.assertEqual(await pool.start_monitor(2, S(user_id=7), 9), 2)
+            new = pool.monitors[2]
+            self.assertEqual(new.entries.active_bosses(), [2])
+            worker.register.assert_awaited_once_with(new, top)
+            with self.assertRaises(module.CancelledError):
+                await old.record_change(top, 1)
+            self.assertFalse(await pool.stop_monitor(2, expected=old))
+            with self.assertRaises(PermissionError):
+                await pool.stop_monitor(2, owner_id=8)
+            self.assertTrue(await pool.stop_monitor(2, owner_id=7))
+            self.assertNotIn(2, module.run_group)
+            db.save_battle_entries.assert_awaited_once()
+
     async def test_timer_save_retries_without_interrupting_reports(self):
         clan = self.monitor_module.ClanBattle(1)
         clan.entries.observe(1, 2, 1, 100)
@@ -549,6 +613,7 @@ class MonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 clan.damage_correction.cap_for = lambda _: 100
                 pool = module.ClanBattlePool(1)
                 pool.add_task = AsyncMock()
+                pool.auto_sleep = AsyncMock()
                 item = module.PrioritizedQueryItem(data=module.ClanbattleItem(clan, 1))
                 with patch.object(module, "damage_reconciler", S(observe=AsyncMock())):
                     await pool.do_single(item)

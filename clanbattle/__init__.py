@@ -11,7 +11,6 @@ from loguru import logger
 from ..basedata import NoticeType
 from ..database.dal import pcr_sqla, Account, RecordDao
 from ..database.models import ClanBattleKPI, NoticeCache, SLDao
-from ..login import query
 from ..setting import ClientSetting
 from ..util.auto_boss import clan_boss_info
 from ..util.decorator import check_account_qqid, check_priv_adimin
@@ -28,9 +27,8 @@ from .base import (
 )
 
 from .kpi import kpi_report
-from .model import ClanBattle, ClanbattleItem, ClanBattlePool, PrioritizedQueryItem
+from .model import ClanBattlePool
 from .reconciliation import damage_reconciler
-from ..login import run_group
 from ..util.tools import anywhere_send
 
 help_text = """
@@ -53,7 +51,7 @@ help_text = """
 【查树】栞栞树上有几个人
 【下树】寄，掉刀了
 【挂树 + 数字】失误了, 寄
-【sl】记录群成员SL；仅一条进刀时自动结束计时，多条时请用sl1～sl5指定Boss
+【sl】记录SL并结束最早一条进刀计时；多个Boss同时有人进刀时请用sl1～sl5指定Boss
 【sl?】栞栞今天有没有用过sl
 【申请出刀 + 数字 + （留言） 】 申请打boss，boss死亡自动清空
 【取消申请】 模拟10次挂10次，老子不打了
@@ -65,9 +63,9 @@ help_text = """
 【删除kpi+ 游戏id】删除特定补正
 """.strip()
 
-clanbattle_info: Dict[int, ClanBattle] = {}
 notice_update_time: Dict[int, int] = {}
 clanbattle_pool = ClanBattlePool(ClientSetting.clanbattle_max.value)
+clanbattle_info = clanbattle_pool.monitors
 
 
 @nonebot.on_startup
@@ -97,44 +95,30 @@ async def clanbattle_monitor(
 
     await bot.send(ev, f"正在登录账号，请耐心等待，当前监控玩家为{account.name}")
 
-    # 初始化
-    if group_id not in clanbattle_info:
-        clanbattle_info[group_id] = ClanBattle(group_id)
-    clan_info = clanbattle_info[group_id]
     try:
-        await clan_info.init(await query(account), qq_id, ev.self_id)
-    except Exception:
-        try:
-            await clan_info.init(await query(account, True), qq_id, ev.self_id)
-        except Exception as e:
-            await bot.send(
-                ev, "初始化多次失败，请重绑账号或者手动上号检查是否可登录后重试"
-            )
-            await bot.send(ev, str(e))
-            return
+        loop_num = await clanbattle_pool.start_monitor(group_id, account, ev.self_id)
+    except Exception as error:
+        logger.warning(f"会战群{group_id}启动失败：{type(error).__name__}")
+        await bot.send(ev, "启动监控失败，请检查绑定账号后重试。")
+        return
 
-    loop_num = clan_info.loop_num
     await bot.send(
         ev,
         f"开始监控中, 可以发送【取消出刀监控】或者顶号退出\n#监控编号HN000{loop_num}",
-    )
-    await clanbattle_pool.add_task(
-        PrioritizedQueryItem(data=ClanbattleItem(clan_info, loop_num))
     )
 
 
 @sv.on_fullmatch("取消出刀监控")
 async def delete_monitor(bot: HoshinoBot, ev: CQEvent):
-    group_id = ev.group_id
-    qq_id = ev.user_id
-    if group_id not in clanbattle_info:
-        await bot.send(ev, "本群未曾开过出刀监控")
-        return
-    clan_info = clanbattle_info[group_id]
-    if qq_id == clan_info.user_id or priv.check_priv(ev, priv.ADMIN):
-        clan_info.loop_num += 1
-    else:
+    owner_id = None if priv.check_priv(ev, priv.ADMIN) else ev.user_id
+    try:
+        stopped = await clanbattle_pool.stop_monitor(ev.group_id, owner_id)
+    except PermissionError:
         await bot.send(ev, "你不是监控人或者管理")
+        return
+    await bot.send(
+        ev, "出刀监控已关闭" if stopped else "本群没有运行中的出刀监控"
+    )
 
 
 @sv.on_fullmatch("状态")
@@ -278,10 +262,12 @@ async def addsl(bot: HoshinoBot, ev: CQEvent, qq_id: int):
         added = await pcr_sqla.add_sl(sl)
     else:
         async with clan.entry_lock:
+            if clan is not clanbattle_info.get(ev.group_id) or not clan.loop_check:
+                await bot.send(ev, '监控状态已改变，SL尚未记录，请重试。', at_sender=True)
+                return
             active = clan.entries.active_bosses()
-            count = sum(len(state['entries']) for state in clan.entries.bosses.values())
-            if not specified and count > 1:
-                await bot.send(ev, '当前有多条进刀，请发送 sl1～sl5 指定Boss', at_sender=True)
+            if not specified and len(active) > 1:
+                await bot.send(ev, '当前有多个Boss正在进刀，请发送 sl1～sl5 指定Boss', at_sender=True)
                 return
             boss = int(specified) if specified else next(iter(active), None)
             if specified and boss not in active:
@@ -568,8 +554,7 @@ async def refresh_record():
 
 @sv.scheduled_job('cron', hour='5', minute='5') #推送5点时的名次
 async def rank_and_status():
-    for group_id in run_group:
-        clan_info: ClanBattle = clanbattle_info[group_id]
+    for group_id, clan_info in list(clanbattle_info.items()):
         msg = f'凌晨5点时的排名为：{clan_info.rank}'
         if not clan_info.loop_check:
             continue

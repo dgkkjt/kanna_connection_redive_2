@@ -21,6 +21,12 @@ class EntryTracker:
         return json.dumps({'period': self.period, 'bosses': self.bosses,
                            'settled': self.settled, 'defeated': sorted(self.defeated)})
 
+    def sync_boss(self, boss):
+        # A kill may already have left the history window during downtime.
+        state = self.bosses.get(str(boss.order_num))
+        if state and (state['lap'] != boss.lap_num or boss.current_hp == 0):
+            del self.bosses[str(boss.order_num)]
+
     def settle(self, history):
         key = f'{history.history_id}:{history.viewer_id}:{history.lap_num}:{history.order_num}:{history.create_time}'
         if history.kill:
