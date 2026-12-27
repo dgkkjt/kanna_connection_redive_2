@@ -7,7 +7,6 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from loguru import logger
@@ -57,7 +56,7 @@ class ReconciliationCoordinator:
         self._registrations = OrderedDict()
         self._idle_until = 0
 
-    def submit(self, clan, lap, boss, max_hp=None, kill_key=None, needs_job=False):
+    def submit(self, clan, lap, boss, max_hp=None, kill_key=None, needs_job=False, manual=False):
         realm = realm_for(clan.client)
         key = (realm, clan.clan_id, clan.clan_battle_id, lap, boss)
         with self._guard:
@@ -65,11 +64,12 @@ class ReconciliationCoordinator:
                 if len(self._observations) >= 512:
                     return False
                 self._observations[key] = dict(period=getattr(clan, "battle_period", 0),
-                    max_hp=max_hp, groups=set(), kills=set(), needs_job=False)
+                    max_hp=max_hp, groups=set(), kills=set(), needs_job=False, manual=False)
             entry = self._observations[key]
             entry["groups"].add(clan.group_id)
             entry["max_hp"] = entry["max_hp"] or max_hp
             entry["needs_job"] |= needs_job
+            entry["manual"] |= manual
             if kill_key:
                 entry["kills"].add(tuple(kill_key))
             return True
@@ -91,7 +91,7 @@ class ReconciliationCoordinator:
                     config_hp = clan_boss_info.get_boss_max(lap, boss) if realm.startswith("cn:") else None
                     groups = list(entry["groups"])
                     await self.store.enqueue(realm, clan_id, battle_id, entry["period"], lap, boss,
-                        groups[:99], config_hp, next(iter(entry["kills"]), None))
+                        groups[:99], config_hp, next(iter(entry["kills"]), None), manual=entry["manual"])
                     if len(entry["kills"]) > 1:
                         await self.store.update("%s:%s:%s:%s:%s" % key,
                                                 status="unresolved", reason="multiple_kills")
@@ -102,6 +102,7 @@ class ReconciliationCoordinator:
                             if newer:
                                 entry["groups"].update(newer["groups"])
                                 entry["kills"].update(newer["kills"])
+                                entry["manual"] |= newer["manual"]
                             self._observations[key] = entry
             except Exception:
                 with self._guard:
@@ -110,6 +111,7 @@ class ReconciliationCoordinator:
                         entry["groups"].update(newer["groups"])
                         entry["kills"].update(newer["kills"])
                         entry["needs_job"] |= newer["needs_job"]
+                        entry["manual"] |= newer["manual"]
                     self._observations[key] = entry
                 raise
         for _ in range(5):
@@ -182,14 +184,10 @@ class ReconciliationCoordinator:
         clan._recon_bosses = {}
         clan._recon_deferred = []
         await self.observe(clan, top, [])
-        # Explicitly scoped recovery for the reported incident, not a historical sweep.
-        month = datetime.fromtimestamp(self.clock(), timezone(timedelta(hours=8))).strftime("%Y-%m")
-        if clan.group_id == 619935706 and month == "2026-10":
-            await self.enqueue(clan, 27, 5, (1343423659518, 1793008591))
 
-    async def enqueue(self, clan, lap, boss, kill_key=None):
+    async def enqueue(self, clan, lap, boss, kill_key=None, *, manual=False):
         hp = getattr(clan, "_recon_bosses", {}).get((lap, boss))
-        return self.submit(clan, lap, boss, max_hp=hp, kill_key=kill_key, needs_job=True)
+        return self.submit(clan, lap, boss, max_hp=hp, kill_key=kill_key, needs_job=True, manual=manual)
 
     async def observe(self, clan, top, histories):
         previous = getattr(clan, "_recon_bosses", {})
@@ -201,18 +199,21 @@ class ReconciliationCoordinator:
                             for (lap, boss), hp in current.items()])
         else:
             accepted = True
+        handled = getattr(clan, "handled_kills", set())
         deferred = []
         for history in getattr(clan, "_recon_deferred", []) + list(histories):
-            if history.kill:
+            if history.kill and (history.lap_num, history.order_num) not in handled:
                 if not await self.enqueue(clan, history.lap_num, history.order_num,
                                           (history.viewer_id, history.create_time)):
                     deferred.append(history)
         clan._recon_deferred = deferred[-64:]
         for lap, boss in previous:
-            if any(b.order_num == boss and b.lap_num > lap for b in top.boss_info or []):
+            if (lap, boss) not in handled and any(
+                    b.order_num == boss and b.lap_num > lap for b in top.boss_info or []):
                 accepted = await self.enqueue(clan, lap, boss) and accepted
         if accepted:
             clan._recon_bosses = current
+            handled.intersection_update(current)
         if (not accepted or deferred) and self.clock() >= self._next_error_log:
             logger.warning("伤害校验提交队列已满，延后接收；即时播报继续")
             self._next_error_log = self.clock() + 60
@@ -252,7 +253,7 @@ class ReconciliationCoordinator:
                 with self._guard:
                     clan = self._groups.get(applied["group_id"])
                     if clan:
-                        clan.dao_update_time = int(now)
+                        clan.dao_update_time = max(int(now), clan.dao_update_time + 1)
             elif applied["applied"] == -1:
                 logger.warning("伤害校验 {} 群 {} 未写入：记录缺失、歧义或与已有修正冲突",
                                applied["job_key"], applied["group_id"])

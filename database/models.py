@@ -81,6 +81,8 @@ class RecordDao(DataBase, table=True):
     time: int = Field(title="时间")
     pcrid: int = Field(title="玩家ID")
     damage: int = Field(title="伤害")
+    realm: Optional[str] = Field(default=None, title="游戏区服")
+    clan_id: Optional[int] = Field(default=None, title="公会ID")
     raw_damage: Optional[int] = Field(default=None, title="接口原始伤害")
     clan_battle_id: Optional[int] = Field(default=None, title="会战ID")
     server_battle_log_id: Optional[int] = Field(default=None, title="服务器战报ID")

@@ -14,6 +14,8 @@ from sqlalchemy.pool import NullPool
 
 
 RECORD_COLUMNS = {
+    "realm": "VARCHAR",
+    "clan_id": "BIGINT",
     "raw_damage": "BIGINT",
     "clan_battle_id": "BIGINT",
     "server_battle_log_id": "BIGINT",
@@ -50,7 +52,8 @@ async def migrate(conn):
         "CREATE INDEX IF NOT EXISTS ix_recon_created ON damage_recon_job(created)",
         """CREATE TABLE IF NOT EXISTS damage_recon_group (
             job_key TEXT NOT NULL, group_id BIGINT NOT NULL, applied INTEGER NOT NULL DEFAULT 0,
-            last_report BIGINT NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
+            last_report BIGINT NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+            reason TEXT NOT NULL DEFAULT '',
             PRIMARY KEY(job_key,group_id))""",
         "CREATE INDEX IF NOT EXISTS ix_recon_unapplied ON damage_recon_group(applied,job_key)",
         """CREATE TABLE IF NOT EXISTS damage_recon_report (
@@ -63,6 +66,9 @@ async def migrate(conn):
             updated BIGINT NOT NULL, PRIMARY KEY(realm,clan_id,battle_id,lap,boss))""",
     ):
         await conn.execute(text(statement))
+    group_columns = await conn.execute(text("PRAGMA table_info(damage_recon_group)"))
+    if "retry_at" not in {r[1] for r in group_columns}:
+        await conn.execute(text("ALTER TABLE damage_recon_group ADD COLUMN retry_at REAL NOT NULL DEFAULT 0"))
 
 
 class ReconciliationStore:
@@ -95,7 +101,7 @@ class ReconciliationStore:
                 clan=clan_id, battle=battle_id, cutoff=int(time.time()) - 86400))
 
     async def enqueue(self, realm, clan_id, battle_id, period, lap, boss,
-                      group_id, config_hp, kill_key=None):
+                      group_id, config_hp, kill_key=None, *, manual=False):
         now = int(time.time())
         key = "%s:%s:%s:%s:%s" % (realm, clan_id, battle_id, lap, boss)
         async with self.engine.begin() as conn:
@@ -121,6 +127,17 @@ class ReconciliationStore:
             await conn.execute(text("""INSERT OR IGNORE INTO damage_recon_group
                 (job_key,group_id) VALUES (:key,:group)"""),
                 [dict(key=key, group=group) for group in groups])
+            if manual:
+                # Recheck finished jobs through the worker. Never restart a running scan.
+                restarted = await conn.execute(text("""UPDATE damage_recon_job
+                    SET status='pending',stage='reset',created=:now,updated=:now,due=:now,
+                        attempts=0,reason='',result='{}',expected=NULL,clear_time=NULL
+                    WHERE job_key=:key AND status IN ('complete','unresolved')
+                    AND reason NOT IN ('hp_source_conflict','multiple_kills')"""),
+                    dict(key=key, now=now))
+                if restarted.rowcount:
+                    await conn.execute(text("""UPDATE damage_recon_group
+                        SET applied=0,last_report=0,retry_at=0,reason='' WHERE job_key=:key"""), dict(key=key))
             if kill_key:
                 # A later observation can supply kill evidence missing at enqueue.
                 await conn.execute(text("""UPDATE damage_recon_job SET kill_key=:kill
@@ -241,20 +258,23 @@ class ReconciliationStore:
             job = (await conn.execute(text("""SELECT j.*,g.group_id,g.last_report FROM damage_recon_job j
                 JOIN damage_recon_group g ON g.job_key=j.job_key
                 WHERE j.status='complete' AND g.applied=0 AND j.due<=:now
-                ORDER BY j.due,j.job_key,g.group_id LIMIT 1"""), dict(now=now))).mappings().first()
+                AND g.retry_at<=:now
+                ORDER BY g.retry_at,j.due,j.job_key,g.group_id LIMIT 1"""), dict(now=now))).mappings().first()
             if not job:
                 return None
             result = json.loads(job["result"])
             reports = (await conn.execute(text("""SELECT e.rowid AS evidence_id,e.viewer_id,
-                e.report_id,e.end_time,e.damage AS raw,d.id,d.raw_damage,d.damage,d.correction_method
+                e.report_id,e.end_time,e.damage AS raw,d.id,d.raw_damage,d.damage,d.server_battle_log_id
                 FROM (SELECT rowid,* FROM damage_recon_report WHERE job_key=:key AND rowid>:cursor
                       ORDER BY rowid LIMIT 99) e
                 LEFT JOIN recorddao d ON d.group_id=:group AND d.lap=:lap AND d.boss=:boss
                 AND d.pcrid=e.viewer_id AND d.time=e.end_time
                 AND (d.clan_battle_id=:battle OR d.clan_battle_id IS NULL)
+                AND (d.realm=:realm OR d.realm IS NULL) AND (d.clan_id=:clan OR d.clan_id IS NULL)
                 ORDER BY e.rowid LIMIT 199"""),
                 dict(key=job["job_key"], cursor=job["last_report"], group=job["group_id"],
-                     lap=job["lap"], boss=job["boss"], battle=job["battle_id"]))).mappings().all()
+                     lap=job["lap"], boss=job["boss"], battle=job["battle_id"],
+                     realm=job["realm"], clan=job["clan_id"]))).mappings().all()
             if reports:
                 seen = set()
                 updates = []
@@ -264,12 +284,16 @@ class ReconciliationStore:
                         reason = "ambiguous_report"
                         break
                     seen.add(report["evidence_id"])
-                    if report["id"] is None:
-                        reason = "missing_report"
-                        break
                     is_tail = (report["viewer_id"] == result["viewer_id"]
                                and report["end_time"] == result["end_time"])
-                    if ((report["raw_damage"] is not None and report["raw_damage"] != report["raw"])
+                    if report["id"] is None:
+                        # Pre-monitor hits count towards verified HP only. Never import them.
+                        if not is_tail:
+                            continue
+                        reason = "missing_report"
+                        break
+                    if (report["server_battle_log_id"] not in (None, report["report_id"])
+                            or (report["raw_damage"] is not None and report["raw_damage"] != report["raw"])
                             or not is_tail and report["damage"] != report["raw"]):
                         reason = "raw_or_previous_damage_conflict"
                         break
@@ -278,22 +302,24 @@ class ReconciliationStore:
                 if reason:
                     applied = -1 if reason != "missing_report" or now - job["created"] >= 86400 else 0
                     await conn.execute(text("""UPDATE damage_recon_group SET applied=:applied,
-                        reason=:reason WHERE job_key=:key AND group_id=:group"""),
-                        dict(key=job["job_key"], group=job["group_id"], applied=applied, reason=reason))
-                    await conn.execute(text("UPDATE damage_recon_job SET due=:due WHERE job_key=:key"),
-                                       dict(key=job["job_key"], due=now + 30))
+                        reason=:reason,retry_at=:retry WHERE job_key=:key AND group_id=:group"""),
+                        dict(key=job["job_key"], group=job["group_id"], applied=applied,
+                             reason=reason, retry=now + 30))
                     return dict(group_id=job["group_id"], applied=applied, job_key=job["job_key"])
-                await conn.execute(text("""UPDATE recorddao SET raw_damage=:raw,
-                    clan_battle_id=:battle,server_battle_log_id=:report WHERE id=:id"""), updates)
+                if updates:
+                    await conn.execute(text("""UPDATE recorddao SET raw_damage=:raw,
+                        clan_battle_id=:battle,server_battle_log_id=:report WHERE id=:id"""), updates)
                 await conn.execute(text("""UPDATE damage_recon_group SET last_report=:cursor
                     WHERE job_key=:key AND group_id=:group"""),
                     dict(key=job["job_key"], group=job["group_id"], cursor=reports[-1]["evidence_id"]))
                 return dict(group_id=job["group_id"], applied=0, job_key=job["job_key"])
             args = dict(group=job["group_id"], lap=job["lap"], boss=job["boss"],
-                        viewer=result["viewer_id"], end=result["end_time"], battle=job["battle_id"])
-            rows = (await conn.execute(text("""SELECT id,damage,raw_damage,clan_battle_id,
+                        viewer=result["viewer_id"], end=result["end_time"], battle=job["battle_id"],
+                        realm=job["realm"], clan=job["clan_id"])
+            rows = (await conn.execute(text("""SELECT id,damage,raw_damage,server_battle_log_id,
                 correction_method,correction_evidence FROM recorddao WHERE group_id=:group AND lap=:lap AND boss=:boss
                 AND pcrid=:viewer AND time=:end AND (clan_battle_id=:battle OR clan_battle_id IS NULL)
+                AND (realm=:realm OR realm IS NULL) AND (clan_id=:clan OR clan_id IS NULL)
                 LIMIT 2"""), args)).mappings().all()
             applied = 0
             if len(rows) > 1:
@@ -301,15 +327,16 @@ class ReconciliationStore:
             elif rows:
                 row = rows[0]
                 # A previously corrected value must agree; never silently replace it.
-                conflict = (row["correction_method"] and row["damage"] != result["damage"]
+                conflict = (row["server_battle_log_id"] not in (None, result["report_id"])
+                            or row["correction_method"] and row["damage"] != result["damage"]
                             or row["raw_damage"] is not None and row["raw_damage"] != result["raw_damage"]
                             or row["damage"] not in (result["raw_damage"], result["damage"]))
                 if conflict:
                     applied = -1
                 else:
                     evidence = dict(result)
-                    if row["correction_method"] == "snapshot":
-                        evidence["snapshot"] = json.loads(row["correction_evidence"])
+                    if row["correction_method"] in ("snapshot", "local_total"):
+                        evidence[row["correction_method"]] = json.loads(row["correction_evidence"])
                     await conn.execute(text("""UPDATE recorddao SET raw_damage=:raw,damage=:damage,
                         clan_battle_id=:battle,server_battle_log_id=:report,correction_method='boss_total',
                         correction_evidence=:evidence,corrected_at=:now WHERE id=:id"""),
@@ -319,12 +346,10 @@ class ReconciliationStore:
             # Stop retrying a missing row after the task's original 24h window.
             if not applied and now - job["created"] >= 86400:
                 applied = -1
-            await conn.execute(text("""UPDATE damage_recon_group SET applied=:applied,reason=:reason
-                WHERE job_key=:key AND group_id=:group"""),
+            await conn.execute(text("""UPDATE damage_recon_group SET applied=:applied,reason=:reason,
+                retry_at=:retry WHERE job_key=:key AND group_id=:group"""),
                 dict(key=job["job_key"], group=job["group_id"], applied=applied,
-                     reason="record_conflict" if applied == -1 else ""))
-            await conn.execute(text("UPDATE damage_recon_job SET due=:due WHERE job_key=:key"),
-                               dict(key=job["job_key"], due=now + (0 if applied else 30)))
+                     reason="record_conflict" if applied == -1 else "", retry=0 if applied else now + 30))
             return dict(group_id=job["group_id"], applied=applied, job_key=job["job_key"])
 
     async def cleanup(self, now):

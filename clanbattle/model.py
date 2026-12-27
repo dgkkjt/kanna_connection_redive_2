@@ -29,7 +29,7 @@ from ..util.auto_boss import clan_boss_info
 from .base import find_item, format_bignum, format_precent
 from .damage_correction import DamageCorrectionTracker, history_key
 from .entry_tracker import EntryTracker
-from .reconciliation import damage_reconciler
+from .reconciliation import damage_reconciler, realm_for
 from ..database.reconciliation import encode
 
 
@@ -43,7 +43,18 @@ def estimate_carry_seconds(hp, raw_damage, start_time, battle_time):
     return min(90, 110 - battle_time * hp // raw_damage)
 
 
+@dataclass
+class PendingReport:
+    kill: bool
+    since: float
+    retry_after: float = 0
+
+
 class ClanBattle:
+    DETAIL_GRACE = 60
+    DETAIL_TTL = 600
+    RETRY_INTERVAL = 30
+
     def __init__(self, group_id: int) -> None:
         self.rank = 0  # 会战排名
         self.lap_num = 0  # 周目（会战周目，boss可能多一周目）
@@ -51,6 +62,7 @@ class ClanBattle:
         self.error_count = 0  # 失败计数
         self.loop_check = 0  # 循环检查(时间戳)
         self.group_id = group_id
+        self.clan_id = None
         self.notice_dao = []
         self.notice_tree = []
         self.notice_fighter = []
@@ -62,6 +74,8 @@ class ClanBattle:
         self.damage_correction = DamageCorrectionTracker()
         self.entry_lock = CrossLoopLock()
         self.pending_reports = {}
+        self.kill_checks = {}
+        self.handled_kills = set()
         self.entries = EntryTracker('')
         self.saved_entry_state = self.entries.dump()
 
@@ -138,9 +152,13 @@ class ClanBattle:
     async def add_record(self, loop_num: int):
         # Only match attacks observed since this monitor started. Details can
         # arrive later, including after a newer attack has already been saved.
-        pending = self.pending_reports
+        now = time.monotonic()
+        pending = {k: p for k, p in self.pending_reports.items() if p.retry_after <= now}
         if not pending:
             return {}
+        for report in pending.values():
+            if now - report.since >= self.DETAIL_GRACE:
+                report.retry_after = now + self.RETRY_INTERVAL
         first = await self.get_battle_log(1)
         oldest = min(key[3] for key in pending)
         matched = defaultdict(dict)
@@ -158,27 +176,69 @@ class ClanBattle:
                 break
 
         ambiguous = {key for key, hits in matched.items() if len(hits) > 1}
+        tracker = self.damage_correction
+        for key, hits in matched.items():
+            cap = tracker.cap_for(key)
+            if cap is not None and any(hit.total_damage < cap for hit in hits.values()):
+                tracker.invalidate_keys([key])
         if ambiguous:
-            self.damage_correction.invalidate_keys(ambiguous)
-        rows, timings = [], {}
+            tracker.invalidate_keys(ambiguous)
+        rows, saved, timings = [], [], {}
         for key in sorted(matched, key=lambda k: k[3]):
-            for hit in matched[key].values():
-                if loop_num != self.loop_num:
-                    raise CancelledError
-                row = await self.general_single_record(hit, hit.battle_end_time, key not in ambiguous)
+            # Keep an ambiguous key atomic but isolate timeline errors across keys.
+            batch = []
+            try:
+                for hit in matched[key].values():
+                    if loop_num != self.loop_num:
+                        raise CancelledError
+                    row = await self.general_single_record(hit, hit.battle_end_time, key not in ambiguous)
+                    batch.append(row)
                 if key not in ambiguous:
                     if pending[key].kill:
                         row.flag = 1
                     timings[key] = (row.remain_time, row.battle_time, hit.total_damage)
-                rows.append(row)
+            except CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("群{}战报明细暂不可用，将重试：{}", self.group_id, type(exc).__name__)
+                continue
+            rows.extend(batch)
+            saved.append(key)
         if loop_num != self.loop_num:
             raise CancelledError
         if rows:
             await pcr_sqla.add_record(rows)
-            for key in matched:
-                del pending[key]
+            for key in saved:
+                del self.pending_reports[key]
+                tracker.pending_caps.pop(key, None)  # already applied at insert
             self.dao_update_time = max(int(time.time()), self.dao_update_time + 1)
         return timings
+
+    async def resolve_kills(self):
+        """Wait only for recoverable gaps. Revisit already saved tails after late inserts."""
+        tracker = self.damage_correction
+        now = time.monotonic()
+        for key, deadline in list(self.kill_checks.items()):
+            lap, boss = key[1:3]
+            state = tracker.full_bosses.get((lap, boss))
+            resolved = False
+            if tracker.cap_for(key) is not None:
+                resolved = key not in self.pending_reports
+                if not resolved and now < deadline:
+                    continue
+            elif state and state.kill == key:
+                if state.defeated and state.hits.keys().isdisjoint(self.pending_reports):
+                    evidence = await pcr_sqla.correct_local_total(
+                        self.group_id, realm_for(self.client), self.clan_id, self.clan_battle_id, state)
+                    if evidence:
+                        tracker.remember_local(key, evidence)
+                        self.dao_update_time = max(int(time.time()), self.dao_update_time + 1)
+                        resolved = True
+                elif now < deadline:
+                    continue
+            if resolved or await damage_reconciler.enqueue(self, lap, boss, (key[0], key[3])):
+                del self.kill_checks[key]
+                tracker.full_bosses.pop((lap, boss), None)
 
     async def general_single_record(
         self, record: BattleInfo, time: int, allow_damage_correction: bool = True
@@ -199,6 +259,8 @@ class ClanBattle:
             ),
             "time": time,
             "pcrid": pcrid,
+            "realm": realm_for(self.client),
+            "clan_id": self.clan_id,
             "raw_damage": record.total_damage,
             "clan_battle_id": self.clan_battle_id,
             "server_battle_log_id": record.battle_log_id,
@@ -216,7 +278,7 @@ class ClanBattle:
             if allow_damage_correction and self.damage_correction.cap_for(key) is not None else None
         )
         if evidence:
-            temp_dict.update(correction_method="snapshot", correction_evidence=encode(evidence),
+            temp_dict.update(correction_method=evidence["method"], correction_evidence=encode(evidence),
                              corrected_at=int(unix_time()))
         for i, unit in enumerate(record.units):
             temp_dict[f"unit{i+1}"] = unit.unit_id
@@ -323,18 +385,32 @@ class ClanBattle:
         if loop_num != self.loop_num:
             raise CancelledError
         histories = self.damage_correction.update(clan_battle_top)
-        visible = {history_key(h) for h in clan_battle_top.damage_history or []}
-        if visible:
-            self.pending_reports = {k: h for k, h in self.pending_reports.items() if k in visible}
-        self.pending_reports.update((history_key(h), h) for h in histories)
+        now = time.monotonic()
+        for key, report in list(self.pending_reports.items()):
+            if now - report.since >= self.DETAIL_TTL:
+                self.damage_correction.invalidate_keys([key])
+                del self.pending_reports[key]
+                logger.warning("群{}战报明细超时，停止前台重试", self.group_id)
+        needs_timing = False
+        for history in histories:
+            key = history_key(history)
+            self.pending_reports.setdefault(key, PendingReport(history.kill, now))
+            if history.kill:
+                self.kill_checks[key] = now + self.DETAIL_GRACE
+                self.handled_kills.add(key[1:3])
+                state = self.damage_correction.full_bosses.get(key[1:3])
+                if self.damage_correction.cap_for(key) is not None or (state and state.defeated):
+                    needs_timing = True
         await damage_reconciler.observe(self, clan_battle_top, histories)
-        needs_timing = any(h.kill and self.damage_correction.cap_for(history_key(h)) is not None for h in histories)
         timings = {}
-        if needs_timing:
-            try:
+        try:
+            if needs_timing:
                 timings = await self.add_record(loop_num)
-            except Exception:
-                logger.exception("战报入库失败，将在下轮重试")
+            await self.resolve_kills()
+        except CancelledError:
+            raise
+        except Exception:
+            logger.exception("战报入库或尾刀校验失败，将在下轮重试")
         if loop_num != self.loop_num:
             raise CancelledError
         for history in histories:
@@ -368,11 +444,15 @@ class ClanBattle:
     async def reconcile_damage(self):
         # A detailed report can become visible after top was fetched in the
         # previous iteration. Fix that already-saved row as well as new inserts.
+        await self.resolve_kills()
         pending = dict(self.damage_correction.pending_caps)
         if pending:
-            await pcr_sqla.correct_kill_damage(
-                self.group_id, pending, self.damage_correction.evidence, self.clan_battle_id
+            changed = await pcr_sqla.correct_kill_damage(
+                self.group_id, pending, self.damage_correction.evidence, self.clan_battle_id,
+                realm_for(self.client), self.clan_id,
             )
+            if changed:
+                self.dao_update_time = max(int(time.time()), self.dao_update_time + 1)
             for key, cap in pending.items():
                 if self.damage_correction.pending_caps.get(key) == cap:
                     del self.damage_correction.pending_caps[key]

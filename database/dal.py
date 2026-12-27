@@ -222,7 +222,43 @@ class SQALA:
             async with session.begin():
                 session.add_all(dao_list)
 
-    async def correct_kill_damage(self, group_id: int, caps: dict, evidence=None, battle_id=None):
+    async def correct_local_total(self, group_id, realm, clan_id, battle_id, state):
+        """Use only committed, uniquely matched reports from this full boss."""
+        _, lap, boss, _ = state.kill
+        async with self.async_session() as session, session.begin():
+            records = (await session.execute(select(RecordDao).where(
+                RecordDao.group_id == group_id, RecordDao.realm == realm,
+                RecordDao.clan_id == clan_id, RecordDao.clan_battle_id == battle_id,
+                RecordDao.lap == lap, RecordDao.boss == boss,
+            ))).scalars().all()
+            by_key = {(r.pcrid, r.lap, r.boss, r.time): r for r in records}
+            if (len(by_key) != len(records) or by_key.keys() != state.hits.keys()
+                    or len({(r.pcrid, r.server_battle_log_id) for r in records}) != len(records)):
+                return None
+            previous = 0
+            for key, row in by_key.items():
+                if row.raw_damage is None or row.server_battle_log_id is None:
+                    return None
+                if key != state.kill:
+                    if row.raw_damage != state.hits[key] or row.damage != row.raw_damage:
+                        return None
+                    previous += row.raw_damage
+            tail = by_key[state.kill]
+            cap = state.max_hp - previous
+            if (not 0 < cap <= min(tail.raw_damage, state.hits[state.kill])
+                    or tail.correction_method or tail.damage != tail.raw_damage):
+                return None
+            evidence = dict(method="local_total", max_hp=state.max_hp,
+                            previous_damage=previous, attack_count=len(records), remaining_hp=cap)
+            tail.damage = cap
+            tail.correction_method = "local_total"
+            tail.correction_evidence = encode(evidence)
+            tail.corrected_at = int(time.time())
+            return evidence
+
+    async def correct_kill_damage(self, group_id: int, caps: dict, evidence=None, battle_id=None,
+                                  realm=None, clan_id=None):
+        changed = False
         async with self.async_session() as session:
             async with session.begin():
                 for (pcrid, lap, boss, timestamp), cap in caps.items():
@@ -234,15 +270,19 @@ class SQALA:
                             RecordDao.boss == boss,
                             RecordDao.time == timestamp,
                             RecordDao.clan_battle_id == battle_id,
+                            RecordDao.realm == realm,
+                            RecordDao.clan_id == clan_id,
                         )
                     )
                     records = result.scalars().all()
                     if (len(records) == 1 and records[0].damage > cap
                             and not records[0].correction_method):
+                        changed = True
                         records[0].damage = cap
                         records[0].correction_method = "snapshot"
                         records[0].correction_evidence = encode((evidence or {}).get((pcrid, lap, boss, timestamp), {}))
                         records[0].corrected_at = int(time.time())
+        return changed
 
     async def get_record_keys_at(self, group_id: int, timestamp: int) -> set:
         async with self.async_session() as session:

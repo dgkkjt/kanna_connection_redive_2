@@ -1447,7 +1447,7 @@ async def notification_stream(token: CookieCache = Depends(verify_cookie)):
                                     "type": "report",
                                     "group_id": group_id,
                                     "title": "会战战报已更新",
-                                    "body": "检测到新的出刀记录",
+                                    "body": "战报数据已更新",
                                     "url": f"/{group_id}/reporttable",
                                 },
                                 ensure_ascii=False,
@@ -2328,6 +2328,21 @@ async def delete_notice_special(
     return "取消成功"
 
 
+def report_state(group_id: int):
+    clan = clanbattle_info.get(group_id)
+    return (report_versions.get(group_id, 0), clan.loop_num if clan else 0,
+            clan.dao_update_time if clan else 0)
+
+
+def dashboard_state(group_id: int):
+    clan = clanbattle_info.get(group_id)
+    # An entry or SL changes the board without creating a battle report.
+    bosses = tuple((b.lap_num, b.current_hp, b.max_hp, b.fighter_num)
+                   for b in clan.boss) if clan and clan.loop_check else ()
+    return (report_state(group_id), notice_update_time.get(group_id, 0),
+            notice_versions.get(group_id, 0), bosses, clan.rank if clan else 0)
+
+
 @api_app.get("/{group_id}/renew_dashboard")
 async def renew_dashboard(
     group_id: int,
@@ -2335,30 +2350,12 @@ async def renew_dashboard(
     member=Depends(verify_group_access),
 ):
     async def dashboard_generator():
-        last_report_time = int(time.time())
-        last_notice_time = int(time.time())
-        last_report_version = report_versions.get(group_id, 0)
-        last_notice_version = notice_versions.get(group_id, 0)
+        previous = dashboard_state(group_id)
         while True:
             await asyncio.sleep(10)
-            current_report_version = report_versions.get(group_id, 0)
-            current_notice_version = notice_versions.get(group_id, 0)
-            if clan_info := clanbattle_info.get(group_id, None):
-                if (
-                    clan_info.dao_update_time > last_report_time
-                    or current_report_version != last_report_version
-                ):
-                    last_report_time = clan_info.dao_update_time
-                    last_report_version = current_report_version
-                    yield json.dumps(await dashboard_info(group_id, token, member))
-                    continue
-            update_timestamp = notice_update_time.get(group_id, 0)
-            if (
-                update_timestamp > last_notice_time
-                or current_notice_version != last_notice_version
-            ):
-                last_notice_time = update_timestamp
-                last_notice_version = current_notice_version
+            current = dashboard_state(group_id)
+            if current != previous:
+                previous = current
                 yield json.dumps(await dashboard_info(group_id, token, member))
 
     return EventSourceResponse(content=dashboard_generator())
@@ -2371,22 +2368,13 @@ async def renew_report(
     member=Depends(verify_group_access),
 ):
     async def report_generator():
-        last_report_time = int(time.time())
-        last_report_version = report_versions.get(group_id, 0)
+        previous = report_state(group_id)
         while True:
             await asyncio.sleep(10)
-            current_report_version = report_versions.get(group_id, 0)
-            if clan_info := clanbattle_info.get(group_id, None):
-                if (
-                    clan_info.dao_update_time > last_report_time
-                    or current_report_version != last_report_version
-                ):
-                    yield json.dumps(await clan_report(group_id, token, member))
-                    last_report_time = clan_info.dao_update_time
-                    last_report_version = current_report_version
-            elif current_report_version != last_report_version:
+            current = report_state(group_id)
+            if current != previous:
+                previous = current
                 yield json.dumps(await clan_report(group_id, token, member))
-                last_report_version = current_report_version
 
     return EventSourceResponse(content=report_generator())
 

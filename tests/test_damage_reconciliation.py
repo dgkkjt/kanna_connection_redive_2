@@ -149,6 +149,42 @@ class StoreTests(StoreFixture):
         await self.store.apply_one(self.now + 32)
         self.assertEqual((await self.store.apply_one(self.now + 33))["applied"], 1)
 
+    async def test_group_missing_tail_does_not_block_other_group(self):
+        await self.seed_rows()
+        await self.complete()
+        await self.store.enqueue("cn:0", 123, 99, 1, 27, 5, 1, 1480000000)
+        waiting = await self.store.apply_one(self.now + 1)
+        self.assertEqual((waiting["group_id"], waiting["applied"]), (1, 0))
+        await self.store.apply_one(self.now + 2)
+        applied = await self.store.apply_one(self.now + 3)
+        self.assertEqual((applied["group_id"], applied["applied"]), (619935706, 1))
+
+    async def test_verified_pre_monitor_hits_are_evidence_only(self):
+        await self.seed_rows(battle=99)
+        async with self.engine.begin() as conn:
+            await conn.execute(text("DELETE FROM recorddao WHERE time < 1793008591"))
+        await self.complete()
+        await self.store.apply_one(self.now + 1)
+        self.assertEqual((await self.store.apply_one(self.now + 2))["applied"], 1)
+        self.assertEqual(await self.fetch("SELECT damage,raw_damage FROM recorddao"),
+                         [dict(damage=185572608, raw_damage=334980665)])
+
+    async def test_conflicting_server_identifier_does_not_change_tail(self):
+        await self.seed_rows(battle=99)
+        async with self.engine.begin() as conn:
+            await conn.execute(text("UPDATE recorddao SET server_battle_log_id=7"))
+        await self.complete()
+        self.assertEqual((await self.store.apply_one(self.now + 1))["applied"], -1)
+
+    async def test_manual_repeat_resets_completed_job_once(self):
+        await self.complete()
+        await self.store.enqueue("cn:0", 123, 99, 1, 27, 5, 619935706, 1480000000, manual=True)
+        job = await self.store.due(self.now + 1)
+        self.assertEqual(job["stage"], "reset")
+        await self.store.reset(job["job_key"])
+        await self.store.enqueue("cn:0", 123, 99, 1, 27, 5, 619935706, 1480000000, manual=True)
+        self.assertEqual((await self.store.due(self.now + 2))["stage"], "before")
+
     async def test_conflicting_previous_damage_does_not_change_tail(self):
         await self.seed_rows()
         async with self.engine.begin() as conn:
@@ -484,6 +520,104 @@ class MonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         sys.modules[battle_base.__name__] = battle_base
         cls.monitor_module = importlib.import_module(PACKAGE + ".clanbattle.model")
 
+    async def test_incident_snapshot_local_late_and_gap(self):
+        module = self.monitor_module
+        maximum = 1480000000
+        def top(hits, hp, lap=27):
+            return S(damage_history=hits, boss_info=[S(
+                lap_num=lap, order_num=5, current_hp=hp, max_hp=maximum)])
+
+        for mode in ("snapshot", "same_second", "late", "gap", "timeout", "inconsistent"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                db = dal.SQALA(directory + "/test.db")
+                await db.create_all()
+                worker = reconciliation.ReconciliationCoordinator(AsyncMock())
+                clan = module.ClanBattle(1)
+                clan.clan_id, clan.clan_battle_id = 123, 99
+                clan.notice_text = AsyncMock(return_value="")
+                clan.client = S(platfrom=0, time_line_report=AsyncMock(
+                    return_value=S(start_remain_time=90, battle_time=90)))
+                unit = S(unit_id=100101, unit_level=1, damage=1, unit_rarity=1,
+                         promotion_level=1, unique_equip_slot=[])
+                records = [S(**vars(r), user_name="test", units=[unit]) for r in INCIDENT]
+                if mode == "same_second":
+                    records[-2].battle_end_time = records[-1].battle_end_time
+                hits = [history(r.target_viewer_id, r.total_damage, r.battle_end_time,
+                                int(i == 4)) for i, r in enumerate(records)]
+                page = S(max_page=1, battle_list=records[:3])
+                clan.get_battle_log = AsyncMock(return_value=page)
+                start = top([], maximum)
+                clan.damage_correction.reset(start)
+                await worker.register(clan, start)
+                with patch.object(module, "pcr_sqla", db), patch.object(module, "damage_reconciler", worker):
+                    async def poll(snapshot):
+                        if not await clan.record_change(snapshot):
+                            await clan.add_record(0)
+                        await clan.reconcile_damage()
+                        await worker.flush_observations()
+
+                    await poll(top(hits[2::-1], 521029119))
+                    page.battle_list = records[:]
+                    batch = hits[::-1]
+                    hp = 0
+                    if mode == "gap":
+                        batch = batch[:2]
+                    elif mode == "same_second":
+                        batch[:2] = reversed(batch[:2])
+                    elif mode in ("timeout", "late", "inconsistent"):
+                        hp = 521029119  # kill already visible, HP update still in flight
+                        if mode == "inconsistent":
+                            records[3].total_damage -= 1
+                        else:
+                            page.battle_list.remove(records[3])
+                    await poll(top(batch, hp))
+                    if mode in ("late", "timeout"):
+                        async with db.async_session() as session:
+                            self.assertEqual((await session.execute(text(
+                                "SELECT damage FROM recorddao WHERE flag=1"))).scalar(), 334980665)
+                        worker.store.enqueue.assert_not_awaited()
+                        if mode == "late":
+                            page.battle_list.append(records[3])
+                        else:
+                            for key in clan.kill_checks:
+                                clan.kill_checks[key] = 0
+                    await poll(top(batch, 0))
+                    await poll(top([], maximum, 28))
+                    self.assertEqual(len(clan.notice_dao), 5)
+                    async with db.async_session() as session:
+                        tail = (await session.execute(text("""SELECT damage,raw_damage,
+                            correction_method,correction_evidence FROM recorddao WHERE flag=1"""))).one()
+                    if mode in ("gap", "timeout", "inconsistent"):
+                        self.assertEqual(tail.damage, 334980665)
+                        worker.store.enqueue.assert_awaited_once()
+                    else:
+                        worker.store.enqueue.assert_not_awaited()
+                        self.assertEqual((tail.damage, tail.raw_damage), (185572608, 334980665))
+                        self.assertEqual(tail.correction_method,
+                                         "snapshot" if mode == "snapshot" else "local_total")
+                        self.assertEqual(json.loads(tail.correction_evidence)["remaining_hp"], 185572608)
+                        if mode != "late":
+                            self.assertTrue(any("预计返秒61s" in msg for msg in clan.notice_dao))
+                await db.engine.dispose()
+
+    async def test_failed_timeline_survives_history_rotation_without_repeating_good_rows(self):
+        module = self.monitor_module
+        clan = module.ClanBattle(1)
+        a, b = history(1, 100, 10), history(2, 200, 20)
+        clan.damage_correction.reset(S(damage_history=[], boss_info=[]))
+        clan.get_battle_log = AsyncMock(return_value=S(max_page=1,
+            battle_list=[report(1, 100, 10), report(2, 200, 20)]))
+        rows = [S(remain_time=90, battle_time=90) for _ in range(2)]
+        clan.general_single_record = AsyncMock(side_effect=[OSError(), *rows])
+        db = S(add_record=AsyncMock(), save_battle_entries=AsyncMock())
+        with patch.object(module, "pcr_sqla", db), patch.object(module, "damage_reconciler", S(observe=AsyncMock())):
+            for hits in ([b, a], [b], [b]):
+                await clan.record_change(S(damage_history=hits, boss_info=[]))
+                await clan.add_record(0)
+        self.assertEqual([c.args[0] for c in db.add_record.await_args_list], [[rows[0]], [rows[1]]])
+        self.assertEqual(len(clan.notice_dao), 2)
+        self.assertFalse(clan.pending_reports)
+
     async def test_monitor_saves_raw_and_effective_damage_and_snapshot_evidence(self):
         clan = self.monitor_module.ClanBattle(619935706)
         clan.clan_battle_id = 99
@@ -625,13 +759,14 @@ class MonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_delayed_detail_reconciliation_passes_battle_and_evidence(self):
         clan = self.monitor_module.ClanBattle(619935706)
         clan.clan_battle_id = 99
+        clan.client, clan.clan_id = S(platfrom=0), 123
         key = (1, 27, 5, 100)
         clan.damage_correction.pending_caps[key] = 50
         clan.damage_correction.evidence[key] = {"remaining_hp": 50}
         db = S(correct_kill_damage=AsyncMock())
         with patch.object(self.monitor_module, "pcr_sqla", db):
             await clan.reconcile_damage()
-        db.correct_kill_damage.assert_awaited_once_with(619935706, {key: 50}, {key: {"remaining_hp": 50}}, 99)
+        db.correct_kill_damage.assert_awaited_once_with(619935706, {key: 50}, {key: {"remaining_hp": 50}}, 99, "cn:0", 123)
         self.assertEqual(clan.damage_correction.pending_caps, {})
 
 

@@ -34,6 +34,7 @@ from ..util.tools import anywhere_send
 help_text = """
 * “+” 表示空格
 【出刀监控】机器人登录账号，监视出刀情况并记录
+【整王校验 + 周目 + 王号】管理员重新校验已击破的王，例如 整王校验 27 5
 【催刀】栞栞谁没出满三刀
 【当前战报】本期会战出刀情况
 【我的战报 + 游戏名称】 栞栞个人出刀情况
@@ -106,6 +107,24 @@ async def clanbattle_monitor(
         ev,
         f"开始监控中, 可以发送【取消出刀监控】或者顶号退出\n#监控编号HN000{loop_num}",
     )
+
+
+@sv.on_rex(r"^整王校验\s+([1-9]\d{0,4})\s+([1-5])$")
+@check_priv_adimin(False)
+async def recheck_boss(bot: HoshinoBot, ev: CQEvent, qq_id: int):
+    clan = clanbattle_info.get(ev.group_id)
+    if not clan or not clan.loop_check:
+        await bot.send(ev, "请先开启出刀监控")
+        return
+    lap, order = map(int, ev["match"].groups())
+    boss = clan.boss[order - 1]
+    if lap > boss.lap_num or (lap == boss.lap_num and boss.current_hp != 0):
+        await bot.send(ev, "只能校验本期已经击破的王")
+        return
+    if await damage_reconciler.enqueue(clan, lap, order, manual=True):
+        await bot.send(ev, f"已提交{lap}周目{order}王校验，证据完整时将更新战报。")
+    else:
+        await bot.send(ev, "校验队列已满，请稍后重试。")
 
 
 @sv.on_fullmatch("取消出刀监控")
