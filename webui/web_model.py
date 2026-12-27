@@ -364,8 +364,8 @@ class DashboardResponse(BaseModel):
     name: str = "无"
     clan_name: str = "环奈连结"
     stage: str = "暂无信息"
-    dao: int = 0
-    yesterday_dao: int = 0
+    dao: float = 0
+    yesterday_dao: float = 0
     rank: int = 114514
     state: str = "关闭"
     boss: List[BossInfoCounter] = []
@@ -408,7 +408,17 @@ class ReportResponse(BaseModel):
     me: List[DaoInfo] = []
 
 
+class NoticeInput(BaseModel):
+    sl_boss: Optional[int] = Field(default=None, ge=0, le=5)
+    group_id: int
+    boss: int = Field(ge=0, le=5)
+    notice_type: int
+    lap: int = Field(default=0, ge=0)
+    text: str = ""
+
+
 class SpecialNoticeForm(BaseModel):
+    id: Optional[int] = None
     group_id: str
     boss: int
     notice_type: int

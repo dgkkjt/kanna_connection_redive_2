@@ -276,7 +276,7 @@ class ReconciliationCoordinator:
         if client is None:
             await self.store.update(job["job_key"], due=now + 30)
             return
-        if job["stage"] == "reports":
+        if job["stage"] in ("reports", "reports_desc"):
             cached = self.cached_page(job)
             if cached:
                 seq, records = cached
@@ -285,7 +285,7 @@ class ReconciliationCoordinator:
                     if count > job["expected"]:
                         raise ValueError("attack_count_mismatch")
                     await self.store.update(job["job_key"], cached_seq=seq,
-                        stage="after" if count == job["expected"] else "reports",
+                        stage="after" if count == job["expected"] else job["stage"],
                         due=now + self.GLOBAL_INTERVAL)
                 except ValueError as exc:
                     await self.retry(job, str(exc))
@@ -349,7 +349,7 @@ class ReconciliationCoordinator:
                 raise ValueError("missing_boss_history")
             else:
                 await self.store.update(key, page=job["page"] + 1, due=self.clock() + self.GLOBAL_INTERVAL)
-        elif job["stage"] == "reports":
+        elif job["stage"] in ("reports", "reports_desc"):
             response = ClanBattleLogListResponse.parse_obj(await client.reconciliation_call(
                 ClanBattleLogListRequest(clan_battle_id=job["battle_id"], order_num=job["boss"], page=job["page"])))
             records = response.battle_list
@@ -360,11 +360,25 @@ class ReconciliationCoordinator:
                 raise ValueError("attack_count_mismatch")
             if count == job["expected"]:
                 await self.store.update(key, stage="after", due=self.clock() + self.GLOBAL_INTERVAL)
-            elif not records or not isinstance(response.max_page, int) or job["page"] >= response.max_page:
+            elif not records or not isinstance(response.max_page, int) or response.max_page < 1:
+                raise ValueError("incomplete_reports")
+            elif job["stage"] == "reports_desc":
+                # Page 1 was already consumed. Don't infer completeness from lap order.
+                if job["page"] <= 2:
+                    raise ValueError("incomplete_reports")
+                await self.store.update(key, page=job["page"] - 1, due=self.clock() + self.GLOBAL_INTERVAL)
+            elif job["page"] == 1 and response.max_page > 1:
+                if response.max_page > self.MAX_PAGES:
+                    await self.store.update(key, status="unresolved", reason="page_limit")
+                else:
+                    await self.store.update(key, stage="reports_desc", page=response.max_page,
+                                            due=self.clock() + self.GLOBAL_INTERVAL)
+            elif job["page"] >= response.max_page:
                 raise ValueError("incomplete_reports")
             elif job["page"] >= self.MAX_PAGES:
                 await self.store.update(key, status="unresolved", reason="page_limit")
             else:
+                # Resume pre-upgrade scans which already processed pages 1..N.
                 await self.store.update(key, page=job["page"] + 1, due=self.clock() + self.GLOBAL_INTERVAL)
         else:
             raise ValueError("unknown_stage")

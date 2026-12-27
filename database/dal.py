@@ -24,6 +24,7 @@ from .models import (
     NoticeCache,
     PlayerUnit,
     RecordDao,
+    REPORT_ID_BASE,
     RefreshAccount,
     SLDao,
     SupportUnit,
@@ -38,6 +39,10 @@ def pcr_date(timeStamp: int) -> datetime:
     if now.hour < 5:
         now -= timedelta(days=1)
     return now.replace(hour=5, minute=0, second=0, microsecond=0)  # 用5点做基准
+
+
+class AmbiguousReport(ValueError):
+    """An old second-based report number matches multiple rows."""
 
 
 class SQALA:
@@ -67,6 +72,15 @@ class SQALA:
         async with self.engine.begin() as conn:
             await conn.run_sync(DataBase.metadata.create_all)
             await migrate_damage_reconciliation(conn)
+            box_columns = await conn.execute(text("PRAGMA table_info(playerunit)"))
+            if "platform" not in {column[1] for column in box_columns}:
+                await conn.execute(text("ALTER TABLE playerunit ADD COLUMN platform INTEGER"))
+                # Backfill only when the cached player identifies one bound platform.
+                await conn.execute(text("""UPDATE playerunit SET platform=(
+                    SELECT min(platform) FROM account WHERE user_id=playerunit.user_id
+                    AND viewer_id=playerunit.pcrid HAVING count(DISTINCT platform)=1)"""))
+            await conn.execute(text("""CREATE INDEX IF NOT EXISTS ix_playerunit_owner
+                ON playerunit(user_id,platform,pcrid)"""))
             columns = {
                 row[1]
                 for row in (
@@ -154,23 +168,17 @@ class SQALA:
                     insert_values["user_id"] = user_id
                     await session.execute(insert(Account).values(**insert_values))
 
-    async def delete_account(self, user_id: int, platform: int):
+    async def delete_account(self, user_id: int, platform: Optional[int] = None):
+        filters = [Account.user_id == user_id]
+        if platform is not None:
+            filters.append(Account.platform == platform)
         async with self.async_session() as session:
             async with session.begin():
                 result = await session.execute(
-                    select(Account.refresh).where(
-                        Account.user_id == user_id,
-                        Account.platform == platform,
-                        Account.refresh.is_not(None),
-                    )
+                    select(Account.refresh).where(*filters, Account.refresh.is_not(None))
                 )
                 refresh_accounts = set(result.scalars().all())
-                await session.execute(
-                    delete(Account).where(
-                        Account.user_id == user_id,
-                        Account.platform == platform,
-                    )
-                )
+                await session.execute(delete(Account).where(*filters))
                 for refresh_account in refresh_accounts:
                     result = await session.execute(
                         select(Account.id).where(
@@ -194,13 +202,6 @@ class SQALA:
                     sql = sql.where(Account.platform == platform)
                 await session.execute(
                     sql.values(allow_others=level)
-                )
-
-    async def delete_account(self, user_id: int):
-        async with self.async_session() as session:
-            async with session.begin():
-                await session.execute(
-                    delete(Account).where(Account.user_id == user_id)
                 )
 
     async def query_refresh(self, account: str) -> RefreshAccount:
@@ -293,15 +294,18 @@ class SQALA:
             )
             return {tuple(row) for row in result.all()}
 
-    async def get_history(self, id: int, group_id: int) -> RecordDao:
+    async def get_history(self, id: int, group_id: int) -> Optional[RecordDao]:
+        if not 0 <= id <= 2**63 - 1:
+            return None
+        match = (RecordDao.id == id - REPORT_ID_BASE if id >= REPORT_ID_BASE
+                 else RecordDao.battle_log_id == id)
         async with self.async_session() as session:
-            async with session.begin():
-                result = await session.execute(
-                    select(RecordDao).where(
-                        RecordDao.battle_log_id == id, RecordDao.group_id == group_id
-                    )
-                )
-                return result.scalars().one_or_none()
+            rows = (await session.execute(select(RecordDao).where(
+                RecordDao.group_id == group_id, match
+            ).limit(2))).scalars().all()
+        if len(rows) > 1:
+            raise AmbiguousReport("旧编号对应多条出刀，请刷新战报后使用新编号")
+        return rows[0] if rows else None
 
     async def get_latest_time(self, group_id: int) -> int:
         async with self.async_session() as session:
@@ -347,7 +351,7 @@ class SQALA:
                     )
                 )
                 time = result.fetchone()[0] or 0
-                return ((latest_time - time) // (3600 * 24)) + 1
+                return (date.date() - pcr_date(time).date()).days + 1
 
     async def get_max_dao(self, group_id: int) -> int:
         day = await self.get_clan_day(group_id)
@@ -376,7 +380,7 @@ class SQALA:
                 result = await session.execute(
                     select(RecordDao).where(
                         RecordDao.time >= date.timestamp(),
-                        RecordDao.time <= tomorrow.timestamp(),
+                        RecordDao.time < tomorrow.timestamp(),
                         RecordDao.group_id == group_id,
                     )
                 )
@@ -400,26 +404,16 @@ class SQALA:
                 )
                 return result.scalars().all()
 
-    async def correct_dao(self, dao_id: int, flag: int, group_id: int):
-        async with self.async_session() as session:
-            async with session.begin():
-                result = await session.execute(
-                    select(RecordDao).where(
-                        RecordDao.battle_log_id == dao_id,
-                        RecordDao.group_id == group_id,
-                    )
-                )
-                if result.scalar_one_or_none():
-                    await session.execute(
-                        update(RecordDao)
-                        .where(
-                            RecordDao.battle_log_id == dao_id,
-                            RecordDao.group_id == group_id,
-                        )
-                        .values(flag=flag)
-                    )
-                    return True
-        return False
+    async def correct_dao(self, dao_id: int, flag: float, group_id: int, *, expected=None):
+        record = expected or await self.get_history(dao_id, group_id)
+        if not record:
+            return False
+        async with self.async_session() as session, session.begin():
+            result = await session.execute(update(RecordDao).where(
+                RecordDao.id == record.id, RecordDao.group_id == group_id,
+                RecordDao.pcrid == record.pcrid, RecordDao.time == record.time,
+            ).values(flag=flag))
+            return result.rowcount == 1
 
     # 通知部分
     async def get_notice(
@@ -467,7 +461,18 @@ class SQALA:
                     sql = sql.filter(NoticeCache.user_id == user_id)
                 await session.execute(sql)
 
+    async def delete_single_notice(self, item, group_id, boss, user_id, lap, notice_id=None):
+        filters = [NoticeCache.group_id == group_id, NoticeCache.notice_type == item,
+                   NoticeCache.boss == boss, NoticeCache.user_id == user_id, NoticeCache.lap == lap]
+        if notice_id is not None:
+            filters.append(NoticeCache.id == notice_id)
+        async with self.async_session() as session, session.begin():
+            result = await session.execute(delete(NoticeCache).where(*filters))
+            return result.rowcount > 0
+
     async def add_notice(self, notice: NoticeCache):
+        if notice.notice_type not in (0, 1, 2) or not 1 <= notice.boss <= 5:
+            raise ValueError("无效通知类型或王号")
         async with self.async_session() as session:
             async with session.begin():
                 notice.time = int(time.time())
@@ -565,31 +570,38 @@ class SQALA:
                 await session.execute(sql)
 
     # BOX部分
-    async def refresh_player_units(self, unit_list: List[PlayerUnit], user_id: int):
-        async with self.async_session() as session:
-            async with session.begin():
-                await session.execute(
-                    delete(PlayerUnit).where(PlayerUnit.user_id == user_id)
-                )
-                session.add_all(unit_list)
+    async def refresh_player_units(self, unit_list: List[PlayerUnit], user_id: int, platform: int):
+        for unit in unit_list:
+            unit.platform = platform
+        async with self.async_session() as session, session.begin():
+            await session.execute(delete(PlayerUnit).where(
+                PlayerUnit.user_id == user_id, PlayerUnit.platform == platform))
+            session.add_all(unit_list)
 
-    async def get_player_units(self, user_id: int) -> List[PlayerUnit]:
+    async def get_player_units(self, user_id: int, platform=None, *, supports=False) -> List[PlayerUnit]:
         async with self.async_session() as session:
-            async with session.begin():
-                result = await session.execute(
-                    select(PlayerUnit).where(PlayerUnit.user_id == user_id)
-                )
-                return result.scalars().all()
+            accounts = select(Account).where(Account.user_id == user_id)
+            if platform is None:
+                # QQ and older web clients expect the most recently refreshed BOX.
+                accounts = accounts.join(PlayerUnit, (
+                    (Account.user_id == PlayerUnit.user_id)
+                    & (Account.platform == PlayerUnit.platform)
+                    & (Account.viewer_id == PlayerUnit.pcrid)
+                )).order_by(desc(PlayerUnit.id))
+            else:
+                accounts = accounts.where(Account.platform == platform).order_by(Account.id)
+            account = (await session.execute(accounts.limit(1))).scalars().first()
+            if not account or not account.viewer_id:
+                return []
+            sql = select(PlayerUnit).where(
+                PlayerUnit.user_id == user_id, PlayerUnit.platform == account.platform,
+                PlayerUnit.pcrid == account.viewer_id)
+            if supports:
+                sql = sql.where(PlayerUnit.support_position != 0)
+            return (await session.execute(sql)).scalars().all()
 
-    async def get_player_support_units(self, user_id: int) -> List[PlayerUnit]:
-        async with self.async_session() as session:
-            async with session.begin():
-                result = await session.execute(
-                    select(PlayerUnit).where(
-                        PlayerUnit.user_id == user_id, PlayerUnit.support_position != 0
-                    )
-                )
-                return result.scalars().all()
+    async def get_player_support_units(self, user_id: int, platform=None) -> List[PlayerUnit]:
+        return await self.get_player_units(user_id, platform, supports=True)
 
     async def refresh_support_units(
         self, support_list: List[SupportUnit], group_id: int
@@ -858,6 +870,15 @@ class SQALA:
             async with session.begin():
                 setting.update_time = int(time.time())
                 await session.merge(setting)
+
+    async def web_notification_subscribers(self, group_id, superusers):
+        members = select(ClanBattleMember.user_id).where(ClanBattleMember.group_id == group_id)
+        user = WebNotificationSetting.user_id
+        async with self.async_session() as session:
+            return (await session.execute(select(WebNotificationSetting).where(
+                WebNotificationSetting.enabled.is_(True),
+                user.in_(members) | user.in_(superusers),
+            ))).scalars().all()
 
     async def web_add_notification_event(self, event: WebNotificationEvent):
         async with self.async_session() as session:

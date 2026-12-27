@@ -104,8 +104,8 @@ async def get_day_dao(dao_data: List[RecordDao]) -> Tuple[int, list]:
     return total, [{"dao_num": dao, "names": state[dao]} for dao in state if state[dao]]
 
 
-def get_notice_msg(type: int, user_id: int, boss: int, lap: int, msg: str) -> str:
-    at_msg = MessageSegment.at(user_id)
+def get_notice_msg(type: int, user_id: int, boss: int, lap: int, msg: str, *, plain=False):
+    at_msg = str(user_id) if plain else MessageSegment.at(user_id)
     if type == NoticeType.subscribe.value:
         resp = "预约了"
     elif type == NoticeType.apply.value:
@@ -122,9 +122,10 @@ def get_notice_msg(type: int, user_id: int, boss: int, lap: int, msg: str) -> st
 
 
 def cancel_notice_msg(
-    type: int, user_id: int, boss: int, operator: int = 114514
-) -> str:
-    operator_msg = (MessageSegment.at(operator) + "使") if operator != user_id else ""
+    type: int, user_id: int, boss: int, operator: int = 114514, *, plain=False
+):
+    mention = str if plain else MessageSegment.at
+    operator_msg = (mention(operator) + "使") if operator != user_id else ""
     if type == NoticeType.subscribe.value:
         resp = "取消预约了"
     elif type == NoticeType.apply.value:
@@ -132,4 +133,4 @@ def cancel_notice_msg(
     elif type == NoticeType.tree.value:
         resp = "取消挂树在了"
     resp += f"{boss}王"
-    return operator_msg + MessageSegment.at(user_id) + resp
+    return operator_msg + mention(user_id) + resp

@@ -380,6 +380,27 @@ class SchedulerTests(StoreFixture):
         self.assertEqual(len(self.calls), 4)
         self.assertTrue(all(b[0] - a[0] >= 30 for a, b in zip(self.calls, self.calls[1:])))
 
+    async def test_probe_then_read_latest_pages_first(self):
+        pages = []
+        original = self.client.reconciliation_call
+
+        async def response(request):
+            data = await original(request)
+            if request.url.endswith("battle_log_list"):
+                pages.append(request.page)
+                data["max_page"] = 11
+                data["battle_list"] = data["battle_list"][{1: slice(0, 1), 11: slice(3, 5),
+                                                           10: slice(1, 3)}[request.page]]
+            return data
+
+        self.client.reconciliation_call = response
+        for _ in range(36):
+            await self.worker.tick()
+            self.fake_now += 5
+        self.assertEqual(pages, [1, 11, 10])
+        self.assertEqual(await self.fetch("SELECT status FROM damage_recon_job"), [dict(status="complete")])
+        self.assertTrue(all(b[0] - a[0] >= 30 for a, b in zip(self.calls, self.calls[1:])))
+
     async def test_reuses_normal_monitor_page(self):
         self.worker.offer_page(self.clans[0], S(battle_list=INCIDENT))
         for i in range(20):
@@ -519,6 +540,38 @@ class MonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             setattr(battle_base, name, lambda *args: "")
         sys.modules[battle_base.__name__] = battle_base
         cls.monitor_module = importlib.import_module(PACKAGE + ".clanbattle.model")
+
+    async def test_only_explicit_session_failure_stops_polling(self):
+        module = self.monitor_module
+        errors = importlib.import_module(PACKAGE + ".errorclass")
+        pool = module.ClanBattlePool(1)
+        clan = module.ClanBattle(2)
+        item = S(data=S(clan_info=clan, loop_num=clan.loop_num))
+        pool.stop_monitor = AsyncMock(return_value=False)
+        pool._queue_next_round = AsyncMock()
+        pool._poll = AsyncMock(side_effect=[TimeoutError(), None, errors.ApiException("session", {}, 201)])
+        await pool.do_single(item)
+        self.assertEqual(clan.error_count, 1)
+        await pool.do_single(item)
+        self.assertEqual(clan.error_count, 0)
+        pool.stop_monitor.assert_not_awaited()
+        await pool.do_single(item)
+        pool.stop_monitor.assert_awaited_once_with(2, expected=clan)
+        await asyncio.sleep(0)
+
+    async def test_first_page_probe_does_not_displace_recent_page(self):
+        module = self.monitor_module
+        clan = module.ClanBattle(2)
+        clan.clan_battle_id = 99
+        probe, recent, single = (S(max_page=n) for n in (5, 5, 1))
+        clan.client = S(clan_battle_log=AsyncMock(side_effect=[probe, recent, single]))
+        with patch.object(module.damage_reconciler, "offer_page") as offer:
+            await clan.get_battle_log(1)
+            offer.assert_not_called()
+            await clan.get_battle_log(5)
+            offer.assert_called_once_with(clan, recent)
+            await clan.get_battle_log(1)
+            offer.assert_called_with(clan, single)
 
     async def test_incident_snapshot_local_late_and_gap(self):
         module = self.monitor_module
@@ -768,6 +821,76 @@ class MonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await clan.reconcile_damage()
         db.correct_kill_damage.assert_awaited_once_with(619935706, {key: 50}, {key: {"remaining_hp": 50}}, 99, "cn:0", 123)
         self.assertEqual(clan.damage_correction.pending_caps, {})
+
+
+class AccountAndBattleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db = dal.SQALA(self.temp.name + "/test.db")
+        await self.db.create_all()
+
+    async def asyncTearDown(self):
+        await self.db.engine.dispose()
+        self.temp.cleanup()
+
+    async def test_unbind_one_or_all_and_preserve_shared_credentials(self):
+        for key in ("shared", "other"):
+            await self.db.add_refresh(models.RefreshAccount(account=key, password="test"))
+        for user in (1, 2):
+            await self.db.add_account(user, dict(platform=0, refresh="shared"))
+        await self.db.add_account(1, dict(platform=2, refresh="other"))
+        await self.db.delete_account(1, 0)
+        self.assertEqual([a.platform for a in await self.db.query_account(1)], [2])
+        self.assertIsNotNone(await self.db.query_refresh("shared"))
+        await self.db.delete_account(2)
+        self.assertIsNone(await self.db.query_refresh("shared"))
+        self.assertIsNotNone(await self.db.query_refresh("other"))
+        await self.db.delete_account(1)
+        self.assertIsNone(await self.db.query_refresh("other"))
+
+    async def test_platform_specific_box_and_rebind(self):
+        for platform in (0, 1):
+            await self.db.add_account(1, dict(platform=platform, viewer_id=42))
+            unit = models.PlayerUnit(user_id=1, pcrid=42, unit_id=100+platform, name="test",
+                                     rarity=3, love_level=1, level=1, rank=1, support_position=platform,
+                                     **{"equip_" + str(i): "" for i in range(1, 7)})
+            await self.db.refresh_player_units([unit], 1, platform)
+        self.assertEqual([u.unit_id for u in await self.db.get_player_units(1)], [101])
+        self.assertEqual([u.unit_id for u in await self.db.get_player_units(1, 0)], [100])
+        self.assertEqual([u.unit_id for u in await self.db.get_player_support_units(1, 1)], [101])
+        self.assertFalse(await self.db.get_player_support_units(1, 0))
+        await self.db.add_account(1, dict(platform=0, viewer_id=99))
+        self.assertFalse(await self.db.get_player_units(1, 0))
+
+    async def test_report_ids_and_five_am_boundary(self):
+        start = int(dal.pcr_date(int(time.time())).timestamp())
+        def row(viewer, timestamp):
+            return models.RecordDao(group_id=1, battle_log_id=timestamp % 10000000, lap=27,
+                boss=5, time=timestamp, pcrid=viewer, damage=300, name="test", remain_time=90,
+                battle_time=90, flag=0, unit1=100101, unit1_level=1, unit1_damage=300,
+                unit1_rarity=1, unit1_rank=1, unit1_unique_equip=0)
+        await self.db.add_record([row(1, start-60), row(1, start), row(2, start)])
+        self.assertEqual(await self.db.get_max_dao(1), 6)
+        self.assertEqual(len(await self.db.get_day_rcords(start-60, 1)), 1)
+        self.assertIsNotNone(await self.db.get_history((start-60) % 10000000, 1))
+        with self.assertRaises(dal.AmbiguousReport):
+            await self.db.correct_dao(start % 10000000, 1, 1)
+        a, b = await self.db.get_day_rcords(start, 1)
+        self.assertNotEqual(a.public_id, b.public_id)
+        self.assertIsNone(await self.db.get_history(a.public_id, 2))
+        self.assertTrue(await self.db.correct_dao(a.public_id, 1, 1))
+        self.assertEqual((await self.db.get_history(a.public_id, 1)).flag, 1)
+        self.assertEqual((await self.db.get_history(b.public_id, 1)).flag, 0)
+
+    async def test_stale_notice_and_invalid_boss(self):
+        def notice(boss):
+            return models.NoticeCache(group_id=1, notice_type=0, user_id=2, boss=boss, lap=3, text="")
+        with self.assertRaises(ValueError):
+            await self.db.add_notice(notice(0))
+        await self.db.add_notice(notice(5))
+        self.assertFalse(await self.db.delete_single_notice(0, 1, 5, 2, 0))
+        self.assertFalse(await self.db.delete_single_notice(0, 1, 5, 2, 3, notice_id=999))
+        self.assertTrue(await self.db.delete_single_notice(0, 1, 5, 2, 3))
 
 
 class ORMIntegrationTests(unittest.IsolatedAsyncioTestCase):

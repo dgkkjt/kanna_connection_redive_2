@@ -33,6 +33,9 @@ async def apply_login(session: NoticeSession):
 
 @on_command("set_web_password", aliases=("设置网页密码",), only_to_me=True)
 async def set_web_password(session: NoticeSession):
+    if session.ctx.get("message_type") != "private":
+        await session.send("请仅在私聊中提交凭据。如已在群内发送，请撤回并更换密码或令牌。")
+        return
     content = session.ctx.message.extract_plain_text().split(maxsplit=1)
     if len(content) != 2 or not content[1].strip():
         await session.send("格式：设置网页密码 新密码", ensure_private=True)

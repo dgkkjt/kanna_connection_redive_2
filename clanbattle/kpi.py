@@ -10,7 +10,7 @@ def kpi_dao(damage: int, order: int, lap: int) -> int:
     stage = clan_boss_info.lap2stage(lap)
     rate = damage / clan_boss_info.get_boss_max(lap, order)
 
-    if stage == 5:
+    if stage == "E":
         if rate > standard["high"]:
             return 1.5  # e面高伤特别奖励
         elif rate > standard["e_high"]:

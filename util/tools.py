@@ -1,4 +1,4 @@
-import contextlib
+from loguru import logger
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -62,16 +62,15 @@ def write_config(path: str, config: dict):
 async def anywhere_send(msg: str, group_id: int, self_id: Optional[int] = None):
     if not msg or not group_id:
         return
-    bot = get_bot()
-    for _ in range(2):  # 试两遍
-        with contextlib.suppress(Exception):
-            if self_id:
-                await bot.send_group_msg(
-                    self_id=self_id, group_id=group_id, message=msg
-                )
-            else:
-                await group_send(group_id, msg)
-            return
+    try:
+        if self_id:
+            await get_bot().send_group_msg(self_id=self_id, group_id=group_id, message=msg)
+        else:
+            await group_send(group_id, msg)
+        return True
+    except Exception as exc:
+        logger.warning("向群 {} 发送消息失败 {}", group_id, type(exc).__name__)
+        return False
 
 
 def name2id(name: str) -> Tuple[List[int], str]:

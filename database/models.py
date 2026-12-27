@@ -68,7 +68,16 @@ class RefreshAccount(DataBase, table=True):
     password: str = Field(title="b站密码")
 
 
+# Older public IDs are seconds modulo 10 million. Keep a disjoint range
+# for row-based IDs so old messages can still be resolved unambiguously.
+REPORT_ID_BASE = 10_000_000
+
+
 class RecordDao(DataBase, table=True):
+    @property
+    def public_id(self) -> int:
+        return REPORT_ID_BASE + self.id if self.id is not None else self.battle_log_id
+
     __table_args__ = (
         Index("ix_recorddao_group_time", "group_id", "time"),
         {"keep_existing": True},
@@ -156,6 +165,7 @@ class ClanBattleKPI(DataBase, table=True):
 
 
 class PlayerUnit(DataBase, table=True):
+    platform: Optional[int] = Field(default=None, title="服务器编号")
     __table_args__ = {"keep_existing": True}
     id: Optional[int] = Field(default=None, primary_key=True, title="序号")
     user_id: int = Field(title="玩家QQ")

@@ -168,6 +168,7 @@ async def create_self_cache(bot: HoshinoBot, ev: CQEvent, account: Account, qq_i
         qq_id,
         player_info.user_info.user_name,
         player_info.user_info.viewer_id,
+        platform=account.platform,
         friend_support_list=player_info.friend_support_units,
         support_list=player_info.dispatch_units,
     )
@@ -202,6 +203,7 @@ async def export_box(bot: HoshinoBot, ev: CQEvent):
     qq_id, _ = get_qid(ev)
     supports = await pcr_sqla.get_player_units(qq_id)
 
+    (FilePath.data.value / "temp").mkdir(parents=True, exist_ok=True)
     _path = str(FilePath.data.value / "temp" / f"box_{qq_id}.json")
     with open(_path, "w") as f:
         json.dump([support.dict() for support in supports], f)
@@ -226,6 +228,7 @@ async def recommend_clanbattle(
     await bot.send(ev, "请耐心等候喵~")
     info = await export_library(calculate_dict, account)
 
+    (FilePath.data.value / "temp").mkdir(parents=True, exist_ok=True)
     _path = str(FilePath.data.value / "temp" / f"recommend_clanbattle_{qq_id}.txt")
     with open(_path, "w") as f:
         f.write(info)
@@ -248,6 +251,7 @@ async def recommend_jjc(bot: HoshinoBot, ev: CQEvent, account: Account, qq_id: i
     await bot.send(ev, "请耐心等候喵~")
     info = await export_library(calculate_dict, account)
 
+    (FilePath.data.value / "temp").mkdir(parents=True, exist_ok=True)
     _path = str(FilePath.data.value / "temp" / f"recommend_jjc_{qq_id}.txt")
     with open(_path, "w") as f:
         f.write(info)
@@ -288,6 +292,7 @@ async def box2library(bot: HoshinoBot, ev: CQEvent, account: Account, qq_id: int
     await bot.send(ev, "请耐心等候喵~")
     info = await export_library(calculate_dict, account)
 
+    (FilePath.data.value / "temp").mkdir(parents=True, exist_ok=True)
     _path = str(FilePath.data.value / "temp" / f"library_{qq_id}.txt")
     with open(_path, "w") as f:
         f.write(info)

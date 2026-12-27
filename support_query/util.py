@@ -258,6 +258,7 @@ async def save_player_units(
     viewer_id: int,
     friend_support_list: List[SupportUnitSetting],
     support_list: List[UnitDataForClanMember],
+    platform: int,
 ):
     temp_units = []
     love_dict = {love.chara_id: love.love_level for love in loves}
@@ -290,7 +291,7 @@ async def save_player_units(
             unit_info["support_position"] = clan_supposrt_ids[unit_data.id] + 2
 
         temp_units.append(PlayerUnit(**unit_info))
-    await pcr_sqla.refresh_player_units(temp_units, qid)
+    await pcr_sqla.refresh_player_units(temp_units, qid, platform)
 
 
 def generate_unit2library(target_rank: float, target_units: List[UnitData]) -> list:

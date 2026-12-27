@@ -1,7 +1,6 @@
 from copy import deepcopy
 import re
 import time
-from typing import Dict
 
 import nonebot
 from hoshino import Service, priv
@@ -9,7 +8,8 @@ from hoshino.typing import CQEvent, HoshinoBot
 from loguru import logger
 
 from ..basedata import NoticeType
-from ..database.dal import pcr_sqla, Account, RecordDao
+from ..database.dal import pcr_sqla, Account, RecordDao, AmbiguousReport
+from .updates import notice_changed, report_changed
 from ..database.models import ClanBattleKPI, NoticeCache, SLDao
 from ..setting import ClientSetting
 from ..util.auto_boss import clan_boss_info
@@ -27,7 +27,7 @@ from .base import (
 )
 
 from .kpi import kpi_report
-from .model import ClanBattlePool
+from .model import ClanBattlePool, account_owns_record
 from .reconciliation import damage_reconciler
 from ..util.tools import anywhere_send
 
@@ -43,7 +43,7 @@ help_text = """
 【出刀详情 + 出刀编号】 栞栞你这刀怎么出的（出刀编号可以通过查看个人战报获得）
 【今日出刀】今日出刀情况
 【昨日出刀】昨日出刀情况
-【启用肃正协议】数据出现异常使用即可清空所有数据（危险！！！）
+【启用肃正协议】仅限管理员，清空本群出刀记录，执行前请备份
 【状态】查看当前进度
 【预约表】栞栞谁预约了
 【预约 + 数字 + （周目）+ （留言） 】预约boss, 周目和留言可不写，默认当前周目
@@ -57,14 +57,21 @@ help_text = """
 【申请出刀 + 数字 + （留言） 】 申请打boss，boss死亡自动清空
 【取消申请】 模拟10次挂10次，老子不打了
 【清空申请】（仅）管理，清空预约
-【修正出刀 + 出刀编号 + (完整刀|尾刀|补偿)"】修正错误刀（出刀编号可以通过查看个人战报获得）
+【修正出刀 + 出刀编号 + (完整刀|尾刀|补偿)】本人或管理员可修正错误刀（出刀编号可以通过查看个人战报获得）
 【会战KPI】查看等效出刀数
 【kpi调整 + 游戏id + 补正】给某个玩家额外的kpi点数，可正可负
-【清空kpi】删除所有kpi补正
-【删除kpi+ 游戏id】删除特定补正
+【管理】清空kpi 删除所有kpi补正
+【管理】删除kpi + 游戏id 删除特定补正
 """.strip()
 
-notice_update_time: Dict[int, int] = {}
+async def member_name(bot, group_id, user_id):
+    try:
+        info = await bot.get_group_member_info(group_id=group_id, user_id=user_id)
+        return info.get("card") or info.get("nickname") or str(user_id)
+    except Exception:
+        return str(user_id)
+
+
 clanbattle_pool = ClanBattlePool(ClientSetting.clanbattle_max.value)
 clanbattle_info = clanbattle_pool.monitors
 
@@ -175,14 +182,12 @@ async def daostate(bot: HoshinoBot, ev: CQEvent):
             if apply_info:
                 msg += f"当前有{len(apply_info)}人申请挑战boss\n"
                 for idx, info in enumerate(apply_info):
-                    member_info = await bot.get_group_member_info(group_id=group_id, user_id=info.user_id)
-                    name = member_info["card"] or member_info["nickname"]
+                    name = await member_name(bot, group_id, info.user_id)
                     msg += f"->{idx+1}：{name} {info.text} 已过去{format_time(now - info.time)}\n"
             if tree_info:
                 msg += f"当前有{len(tree_info)}人在树上\n"
                 for jdx, player in enumerate(tree_info):
-                    member_info= await bot.get_group_member_info(group_id=ev.group_id, user_id=player.user_id)
-                    name = member_info["card"] or member_info["nickname"]
+                    name = await member_name(bot, ev.group_id, player.user_id)
                     msg += f"->{jdx+1}：{name} {player.text} 已过去{format_time(now - player.time)}\n"
                     
     if msg:
@@ -210,7 +215,7 @@ async def subscirbe(bot: HoshinoBot, ev: CQEvent):
             text=text,
         )
     )
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_changed(ev.group_id)
     await bot.send(ev, "预约成功", at_sender=True)
 
 
@@ -225,13 +230,8 @@ async def formsubscribe(bot: HoshinoBot, ev: CQEvent):
         ):
             for player in info:
                 lap = f"第{player.lap}周目" if player.lap else "当前周目"
-                info = await bot.get_group_member_info(
-                    group_id=ev.group_id, user_id=player.user_id
-                )
-                name = "card" if info["card"] else "nickname"
-                msg = (
-                    f"{info[name]}:{player.text}" if player.text else info[name]
-                ) + f" {lap}"
+                name = await member_name(bot, ev.group_id, player.user_id)
+                msg = (f"{name}:{player.text}" if player.text else name) + f" {lap}"
                 subscribers.append(msg)
         if subscribers:
             FormSubscribe += f"\n========={boss}王=========\n" + "\n".join(subscribers)
@@ -252,7 +252,7 @@ async def cancelsubscirbe(bot: HoshinoBot, ev: CQEvent, qq_id: int):
         return
 
     await pcr_sqla.delete_notice(NoticeType.subscribe.value, ev.group_id, boss, qq_id)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_changed(ev.group_id)
     await bot.send(ev, "取消成功", at_sender=True)
 
 
@@ -266,32 +266,39 @@ async def cleansubscirbe(bot: HoshinoBot, ev: CQEvent, qq_id: int):
         return
 
     await pcr_sqla.delete_notice(NoticeType.subscribe.value, ev.group_id, boss)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_changed(ev.group_id)
     await bot.send(ev, "清除成功", at_sender=True)
 
 
 @sv.on_rex(r"^[sS][lL]\s*([1-5])?$")
 @check_priv_adimin()
 async def addsl(bot: HoshinoBot, ev: CQEvent, qq_id: int):
-    clan = clanbattle_info.get(ev.group_id)
-    specified = ev['match'].group(1)
-    sl = SLDao(group_id=ev.group_id, user_id=qq_id, time=int(time.time()))
+    try:
+        message = await record_sl(ev.group_id, qq_id, int(ev["match"].group(1) or 0))
+    except ValueError as exc:
+        message = str(exc)
+    await bot.send(ev, message, at_sender=True)
+
+
+async def record_sl(group_id, qq_id, specified=0, *, legacy_web=False):
+    clan = clanbattle_info.get(group_id)
+    sl = SLDao(group_id=group_id, user_id=qq_id, time=int(time.time()))
     ended_boss = None
     if clan is None or not clan.loop_check:
         added = await pcr_sqla.add_sl(sl)
     else:
         async with clan.entry_lock:
-            if clan is not clanbattle_info.get(ev.group_id) or not clan.loop_check:
-                await bot.send(ev, '监控状态已改变，SL尚未记录，请重试。', at_sender=True)
-                return
+            if clan is not clanbattle_info.get(group_id) or not clan.loop_check:
+                raise ValueError('监控状态已改变，SL尚未记录，请重试。')
             active = clan.entries.active_bosses()
+            # Older web forms always post a boss (default 1), even without a timer.
+            if legacy_web and len(active) <= 1:
+                specified = 0
             if not specified and len(active) > 1:
-                await bot.send(ev, '当前有多个Boss正在进刀，请发送 sl1～sl5 指定Boss', at_sender=True)
-                return
+                raise ValueError('当前有多个Boss正在进刀，请发送 sl1～sl5 指定Boss')
             boss = int(specified) if specified else next(iter(active), None)
             if specified and boss not in active:
-                await bot.send(ev, f'{boss}王没有待结束的进刀，请核对Boss编号；SL尚未记录。', at_sender=True)
-                return
+                raise ValueError(f'{boss}王没有待结束的进刀，请核对Boss编号；SL尚未记录。')
             if boss is None:
                 added = await pcr_sqla.add_sl(sl)
             else:
@@ -304,12 +311,13 @@ async def addsl(bot: HoshinoBot, ev: CQEvent, qq_id: int):
                     clan.saved_entry_state = state
                     clan.boss[boss - 1].fighter_num = len(updated.bosses[str(boss)]['entries'])
                     ended_boss = boss
-    message = 'SL已记录' if added else '今天已经SL过了'
+    if not added:
+        raise ValueError('今天已经SL过了')
+    message = 'SL已记录'
     if ended_boss is not None:
         message += f'，已结束{ended_boss}王最早一条进刀计时'
-    if added:
-        notice_update_time[ev.group_id] = int(time.time())
-    await bot.send(ev, message, at_sender=True)
+    notice_changed(group_id)
+    return message
 
 
 @sv.on_fullmatch(("sl?", "SL?", "sl？", "SL？"))
@@ -321,7 +329,7 @@ async def issl(bot: HoshinoBot, ev: CQEvent, qq_id: int):
         await bot.send(ev, "今天还没有使用过SL", at_sender=True)
 
 
-@sv.on_rex(r"^(上|挂)树\s?(\d)\s?(.+)?$")
+@sv.on_rex(r"^(上|挂)树\s?([1-5])(?!\d)\s?(.+)?$")
 @check_priv_adimin()
 async def climbtree(bot: HoshinoBot, ev: CQEvent, qq_id: int):
     match: re.Match = ev["match"]
@@ -336,7 +344,7 @@ async def climbtree(bot: HoshinoBot, ev: CQEvent, qq_id: int):
             text=text,
         )
     )
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_changed(ev.group_id)
     await bot.send(ev, "上树成功", at_sender=True)
 
 
@@ -344,7 +352,7 @@ async def climbtree(bot: HoshinoBot, ev: CQEvent, qq_id: int):
 @check_priv_adimin()
 async def offtree(bot: HoshinoBot, ev: CQEvent, qq_id: int):
     await pcr_sqla.delete_notice(NoticeType.tree.value, ev.group_id, user_id=qq_id)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_changed(ev.group_id)
     await bot.send(ev, "下树成功", at_sender=True)
 
 
@@ -355,14 +363,12 @@ async def checktree(bot: HoshinoBot, ev: CQEvent):
         if info := await pcr_sqla.get_notice(NoticeType.tree.value, ev.group_id, i):
             reply += f"{i}王树上目前有{len(info)}人\n"
             for i, player in enumerate(info):
-                player_info = await bot.get_group_member_info(
-                    group_id=ev.group_id, user_id=player.user_id
-                )
-                reply += f'->{i+1}：{player_info["card" if player_info["card"] else "nickname"]} {player.text} 已过去{format_time(time.time() - player.time)}\n'
+                name = await member_name(bot, ev.group_id, player.user_id)
+                reply += f'->{i+1}：{name} {player.text} 已过去{format_time(time.time() - player.time)}\n'
     await bot.send(ev, reply or "目前树上空空如也")
 
 
-@sv.on_rex(r"^申请出刀\s?(\d)\s?(\S+)?$")
+@sv.on_rex(r"^申请出刀\s?([1-5])(?!\d)\s?(\S+)?$")
 @check_priv_adimin()
 async def apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
 
@@ -379,7 +385,7 @@ async def apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
             text=text,
         )
     )
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_changed(ev.group_id)
     await bot.send(ev, "申请成功", at_sender=True)
     msg = ""
     apply_info = await pcr_sqla.get_notice(
@@ -388,10 +394,7 @@ async def apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
     msg += f"========={boss}王=========\n"
     msg += f"当前有{len(apply_info)}人申请挑战boss\n"
     for i, info in enumerate(apply_info):
-        member_info = await bot.get_group_member_info(
-            group_id=ev.group_id, user_id=info.user_id
-        )
-        name = member_info["card"] or member_info["nickname"]
+        name = await member_name(bot, ev.group_id, info.user_id)
         msg += f"->{i+1}：{name} {info.text} 已过去{format_time(now - info.time)}\n"
     await bot.send(ev, msg.strip())
 
@@ -401,7 +404,7 @@ async def apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
 async def cancel_apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
 
     await pcr_sqla.delete_notice(NoticeType.apply.value, ev.group_id, user_id=qq_id)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_changed(ev.group_id)
     await bot.send(ev, "取消成功", at_sender=True)
 
 
@@ -409,7 +412,7 @@ async def cancel_apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
 @check_priv_adimin(False)
 async def clear_apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
     await pcr_sqla.delete_notice(NoticeType.apply.value, ev.group_id)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_changed(ev.group_id)
     await bot.send(ev, "清空成功", at_sender=True)
 
 
@@ -430,8 +433,10 @@ async def dao_state(bot: HoshinoBot, ev: CQEvent):
 
 
 @sv.on_fullmatch("启用肃正协议")
-async def kill_all(bot: HoshinoBot, ev: CQEvent):
+@check_priv_adimin(False)
+async def kill_all(bot: HoshinoBot, ev: CQEvent, qq_id: int):
     await pcr_sqla.refresh(RecordDao, -1, ev.group_id)
+    report_changed(ev.group_id)
     await bot.send(
         ev,
         "[WARNING]肃正协议将清理一切事物（不分敌我），期间出现任何报错均为正常现象，事后请重新开启出刀监控",
@@ -484,22 +489,40 @@ async def player_report(bot: HoshinoBot, ev: CQEvent):
 
 @sv.on_prefix("出刀详情")
 async def single_player_report(bot: HoshinoBot, ev: CQEvent):
-    if _id := ev.message.extract_plain_text().strip():
-        if not _id.isdigit():
-            await bot.send(ev, "请输入正确的出刀编号")
-        elif info := await pcr_sqla.get_history(int(_id), ev.group_id):
-            await bot.send(ev, await dao_detial(info))
-        else:
-            await bot.send(ev, "请检查你的出刀编号是否正确。")
+    number = ev.message.extract_plain_text().strip()
+    if not re.fullmatch(r"[0-9]{1,18}", number):
+        await bot.send(ev, "请输入正确的出刀编号")
+        return
+    try:
+        info = await pcr_sqla.get_history(int(number), ev.group_id)
+    except AmbiguousReport as exc:
+        await bot.send(ev, str(exc))
+        return
+    await bot.send(ev, await dao_detial(info) if info else "请检查你的出刀编号是否正确。")
 
 
 @sv.on_rex(r"修正出刀\s?(\d+)\s?(完整刀|尾刀|补偿)")
 async def correct_dao(bot: HoshinoBot, ev: CQEvent):
     info: re.Match = ev["match"]
-    dao = info[2]
-    if await pcr_sqla.correct_dao(
-        int(info[1]), 0 if dao == "完整刀" else 1 if dao == "尾刀" else 0.5, ev.group_id
-    ):
+    if len(info[1]) > 18:
+        await bot.send(ev, "出刀编号无效")
+        return
+    try:
+        record = await pcr_sqla.get_history(int(info[1]), ev.group_id)
+    except AmbiguousReport as exc:
+        await bot.send(ev, str(exc))
+        return
+    if not record:
+        await bot.send(ev, "找不到该出刀记录")
+        return
+    if not priv.check_priv(ev, priv.ADMIN):
+        accounts = await pcr_sqla.query_account(ev.user_id)
+        if not any(account_owns_record(a, record) for a in accounts):
+            await bot.send(ev, "只能修正自己的出刀记录")
+            return
+    flag = {"完整刀": 0, "尾刀": 1, "补偿": 0.5}[info[2]]
+    if await pcr_sqla.correct_dao(record.public_id, flag, ev.group_id, expected=record):
+        report_changed(ev.group_id)
         await bot.send(ev, "修改成功")
     else:
         await bot.send(ev, "请检查你输入了正确的出刀编号")
@@ -542,14 +565,20 @@ async def correct_kpi(bot: HoshinoBot, ev: CQEvent, qq_id: int):
 
 
 @sv.on_fullmatch("清空kpi", "清空KPI")
-async def clean_kpi(bot: HoshinoBot, ev: CQEvent):
+@check_priv_adimin(False)
+async def clean_kpi(bot: HoshinoBot, ev: CQEvent, qq_id: int):
     await pcr_sqla.delete_kpi(ev.group_id)
     await bot.send(ev, "清空成功")
 
 
 @sv.on_prefix("删除kpi", "删除KPI")
-async def del_kpi(bot: HoshinoBot, ev: CQEvent):
-    await pcr_sqla.delete_kpi(ev.group_id, int(ev.message.extract_plain_text().strip()))
+@check_priv_adimin(False)
+async def del_kpi(bot: HoshinoBot, ev: CQEvent, qq_id: int):
+    target = ev.message.extract_plain_text().strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", target):
+        await bot.send(ev, "请填写有效的游戏ID")
+        return
+    await pcr_sqla.delete_kpi(ev.group_id, int(target))
     await bot.send(ev, "删除成功")
 
 

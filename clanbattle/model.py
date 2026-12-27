@@ -11,7 +11,6 @@ from ..basedata import ItemID, NoticeType, stage_dict
 from ..client import (
     BaseClient,
     LoadIndexResponse,
-    check_client,
 )
 from ..client.base import CrossLoopLock
 from ..client.response import (
@@ -21,7 +20,7 @@ from ..client.response import (
 )
 from ..database.dal import pcr_sqla
 from ..database.models import Account, RecordDao
-from ..errorclass import CancelledError
+from ..errorclass import CancelledError, is_session_error
 from ..login import query, run_group
 from ..util.task_pool import PoolBase, PrioritizedQueryItemBase
 from ..util.tools import anywhere_send
@@ -29,8 +28,18 @@ from ..util.auto_boss import clan_boss_info
 from .base import find_item, format_bignum, format_precent
 from .damage_correction import DamageCorrectionTracker, history_key
 from .entry_tracker import EntryTracker
+from .updates import notice_changed
 from .reconciliation import damage_reconciler, realm_for
 from ..database.reconciliation import encode
+
+
+def account_owns_record(account, record):
+    if not account.viewer_id or account.viewer_id != record.pcrid:
+        return False
+    if not record.realm:
+        return True  # historical rows have no realm
+    return record.realm == f"cn:{account.platform}" or (
+        record.realm == f"tw:{str(account.viewer_id)[0]}" and account.platform == 2)
 
 
 def estimate_carry_seconds(hp, raw_damage, start_time, battle_time):
@@ -146,7 +155,9 @@ class ClanBattle:
 
     async def get_battle_log(self, page: int) -> ClanBattleLogListResponse:
         response = await self.client.clan_battle_log(page, self.clan_battle_id)
-        damage_reconciler.offer_page(self, response)
+        # Reserve the short cache admission window for actual recent reports.
+        if page != 1 or (response.max_page or 1) == 1:
+            damage_reconciler.offer_page(self, response)
         return response
 
     async def add_record(self, loop_num: int):
@@ -299,6 +310,7 @@ class ClanBattle:
 
         # 清除需通知成员
         await pcr_sqla.delete_notice(item, self.group_id, order, lap=lap)
+        notice_changed(self.group_id)
 
         if item == NoticeType.apply.value:
             return ""
@@ -578,10 +590,10 @@ class ClanBattlePool(PoolBase):
                 return
             clan_info.error_count += 1
             logger.warning(f"会战群{clan_info.group_id}轮询失败：{type(error).__name__}")
-            if not await check_client(clan_info.client):
+            if is_session_error(error):
                 if await self.stop_monitor(clan_info.group_id, expected=clan_info):
                     await anywhere_send(
-                        "当前账号被顶号，出刀监控已退出", clan_info.group_id, clan_info.bot_id
+                        "当前账号登录状态已失效，出刀监控已退出", clan_info.group_id, clan_info.bot_id
                     )
         finally:
             if loop_num == clan_info.loop_num:
@@ -590,7 +602,10 @@ class ClanBattlePool(PoolBase):
 
     async def _queue_next_round(self, item: PrioritizedQueryItem, elapsed: int):
         clan_info = item.data.clan_info
-        await self.auto_sleep(elapsed, True, f"会战群{clan_info.group_id}")
+        if clan_info.error_count >= 3:
+            await asyncio.sleep(min(120, 10 * clan_info.error_count))
+        else:
+            await self.auto_sleep(elapsed, True, f"会战群{clan_info.group_id}")
         if item.data.loop_num == clan_info.loop_num:
             await self.add_task(item)
 

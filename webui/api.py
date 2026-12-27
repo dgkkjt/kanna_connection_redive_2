@@ -1,4 +1,5 @@
 import asyncio
+from functools import wraps
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import json
@@ -22,11 +23,13 @@ from ..util.tools import daoflag2str, anywhere_send
 from ..clanbattle import (
     clanbattle_info,
     clanbattle_pool,
-    notice_update_time,
+    record_sl,
 )
 from ..util.auto_boss import clan_boss_info
 from ..clanbattle.base import clanbattle_report, cuidao
-from ..database.dal import CookieCache, SLDao, pcr_sqla
+from ..database.dal import CookieCache, AmbiguousReport, pcr_sqla
+from ..clanbattle.model import account_owns_record
+from ..clanbattle.updates import notice_changed, notice_versions, report_changed, report_versions
 from ..database.models import (
     Account,
     ArenaSetting,
@@ -38,6 +41,7 @@ from ..database.models import (
 from ..basedata import NoticeType, Platform
 from ..client import check_client, get_access_key, pcrclient, tw_pcrclient, CrossLoopLock
 from ..client.apiclient import close_async_clients
+from ..client.bilbili_login import set_bot_dispatch
 from ..login import query
 from ..support_query.util import (
     change_support_unit,
@@ -65,8 +69,6 @@ async def close_webui_loop_async_clients():
     await close_async_clients()
 
 
-report_versions: Dict[int, int] = {}
-notice_versions: Dict[int, int] = {}
 avatar_cache: Dict[int, Tuple[float, bytes, str]] = {}
 AVATAR_CACHE_TTL = 3600
 SUPERUSER_IDS = {str(user_id) for user_id in SUPERUSERS}
@@ -119,7 +121,7 @@ async def connected_group(group_id: int, details: bool = False) -> Optional[dict
         info = await bot_access.read(
             "get_group_info", self_id=group["self_id"], group_id=group_id, no_cache=True
         )
-        return {**(info or {}), **group}
+        return {**info, **group} if info else None
     return group
 
 
@@ -197,6 +199,30 @@ def is_quiet_time(start: str, end: str) -> bool:
         return False
 
 
+def best_effort_notification(func):
+    """A delivery failure must not turn a committed action into an HTTP error."""
+    @wraps(func)
+    async def wrapped(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        except Exception as exc:
+            logger.warning(f"通知投递失败 {func.__name__} {type(exc).__name__}")
+    return wrapped
+
+
+@best_effort_notification
+async def send_web_message(msg, group_id, self_id=None):
+    group_id = int(group_id)
+    if not self_id:
+        group = await bot_access.group(group_id)
+        if not group:
+            logger.warning(f"群 {group_id} 无可用机器人，未发送网页消息")
+            return False
+        self_id = group["self_id"]
+    return await bot_access.on_bot_loop(lambda: anywhere_send(msg, group_id, self_id))
+
+
+@best_effort_notification
 async def publish_group_notification(
     group_id: int,
     event_type: str,
@@ -206,34 +232,25 @@ async def publish_group_notification(
 ):
     if event_type not in NOTIFICATION_EVENT_TYPES:
         return
-    recipient_ids = {
-        member.user_id for member in await pcr_sqla.get_group_member(group_id)
-    }
-    recipient_ids.update(
-        int(user_id) for user_id in SUPERUSER_IDS if str(user_id).isdigit()
-    )
-    for user_id in recipient_ids:
-        if (await effective_group_role(group_id, user_id))[0] < ROLE_EMPLOYEE:
+    superusers = [int(uid) for uid in SUPERUSER_IDS if uid.isdigit()]
+    settings = await pcr_sqla.web_notification_subscribers(group_id, superusers)
+    for setting in settings:
+        groups = parse_json_list(setting.group_ids, [])
+        if (not any(str(g) == str(group_id) for g in groups)
+                or event_type not in parse_json_list(setting.event_types, [])):
             continue
-        setting = await pcr_sqla.web_get_notification_setting(user_id)
-        if not setting or not setting.enabled:
-            continue
-        selected_groups = {int(item) for item in parse_json_list(setting.group_ids, []) if str(item).isdigit()}
-        selected_types = set(parse_json_list(setting.event_types, []))
-        if group_id not in selected_groups or event_type not in selected_types:
-            continue
-        await pcr_sqla.web_add_notification_event(
-            WebNotificationEvent(
-                user_id=user_id,
-                group_id=group_id,
-                event_type=event_type,
-                title=title,
-                body=body,
-                url=url,
-            )
-        )
+        try:
+            if (await effective_group_role(group_id, setting.user_id))[0] < ROLE_EMPLOYEE:
+                continue
+            await pcr_sqla.web_add_notification_event(WebNotificationEvent(
+                user_id=setting.user_id, group_id=group_id, event_type=event_type,
+                title=title, body=body, url=url,
+            ))
+        except Exception as exc:
+            logger.warning(f"群 {group_id} 网页通知投递失败 {type(exc).__name__}")
 
 
+@best_effort_notification
 async def publish_user_notification(
     user_id: int,
     event_type: str,
@@ -508,6 +525,7 @@ async def refresh_own_box(account: Account) -> int:
         account.user_id,
         player_info.user_info.user_name,
         player_info.user_info.viewer_id,
+        platform=account.platform,
         friend_support_list=player_info.friend_support_units or [],
         support_list=player_info.dispatch_units or [],
     )
@@ -580,7 +598,7 @@ async def notification_setting_for(user_id: int) -> NotificationSettingForm:
         enabled=setting.enabled,
         delivery=setting.delivery,
         group_ids=sorted(selected_group_ids & allowed_group_ids),
-        event_types=event_types or ["notice", "report", "monitor", "arena", "role"],
+        event_types=event_types,
         quiet_start=setting.quiet_start or "",
         quiet_end=setting.quiet_end or "",
     )
@@ -649,15 +667,11 @@ async def validate_pcr_account(
                 status.HTTP_422_UNPROCESSABLE_ENTITY, "请填写有效的游戏ID"
             )
         if transfer_code:
-            account_value, password_value = (
-                await tw_pcrclient.get_account_by_transfer_code(
-                    form.viewer_id, transfer_code
-                )
-            )
+            raise HTTPException(422, "当前台服客户端仅支持 short_udid、udid 和游戏ID")
         if not account_value or not password_value:
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
-                "请填写 short_udid 和 udid，或使用引继码",
+                "请填写 short_udid 和 udid",
             )
         account = Account(
             user_id=user_id,
@@ -768,12 +782,7 @@ async def qq_avatar(qq_id: int, token: CookieCache = Depends(verify_cookie)):
     )
 
 
-@api_app.get("/user")
-async def user_info(token: CookieCache = Depends(verify_cookie)):
-    user_id = int(token.user_id)
-    web_user = await pcr_sqla.web_query_user(user_id)
-    accounts = await pcr_sqla.query_account(user_id)
-    groups = await pcr_sqla.get_member_group(user_id)
+async def visible_clans(user_id: int):
     if is_hoshino_superuser(user_id):
         local_groups = {
             int(group_id): group_name or "环奈连结"
@@ -789,6 +798,7 @@ async def user_info(token: CookieCache = Depends(verify_cookie)):
             for group_id in sorted(local_groups)
         ]
     else:
+        groups = await pcr_sqla.get_member_group(user_id)
         clan_info = []
         identities = await asyncio.gather(
             *(effective_group_role(group.group_id, user_id) for group in groups)
@@ -799,17 +809,25 @@ async def user_info(token: CookieCache = Depends(verify_cookie)):
             clan_info.append(
                 ClanInfo(
                     group_id=group.group_id,
-                    group_name=group.group_name,
+                    group_name=group.group_name or "环奈连结",
                     priority=level,
                     role=role_name(level),
                 )
             )
+    return clan_info
+
+
+@api_app.get("/user")
+async def user_info(token: CookieCache = Depends(verify_cookie)):
+    user_id = int(token.user_id)
+    web_user = await pcr_sqla.web_query_user(user_id)
+    accounts = await pcr_sqla.query_account(user_id)
     return UserResponse(
         priority=effective_web_priority(user_id, web_user),
         is_superuser=is_hoshino_superuser(user_id),
         user_id=user_id,
         accounts=[account_info(account) for account in accounts],
-        clan=clan_info,
+        clan=await visible_clans(user_id),
         notification=await notification_setting_for(user_id),
     ).dict()
 
@@ -915,6 +933,7 @@ async def game_unit_icon(
 
 @api_app.get("/box")
 async def player_box(
+    platform: Optional[int] = None,
     search: str = "",
     support_only: bool = False,
     page: int = Query(1, ge=1),
@@ -923,9 +942,9 @@ async def player_box(
 ):
     user_id = int(token.user_id)
     units = (
-        await pcr_sqla.get_player_support_units(user_id)
+        await pcr_sqla.get_player_support_units(user_id, platform)
         if support_only
-        else await pcr_sqla.get_player_units(user_id)
+        else await pcr_sqla.get_player_units(user_id, platform)
     )
     keyword = search.strip().lower()
     web_units = [web_game_unit(unit) for unit in units]
@@ -986,7 +1005,7 @@ async def set_player_support(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "无效助战类型")
     if not any(
         unit.unit_id == form.unit_id
-        for unit in await pcr_sqla.get_player_units(user_id)
+        for unit in await pcr_sqla.get_player_units(user_id, form.platform)
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "请先刷新BOX后再选择角色")
     account = await owned_game_account(user_id, form.platform)
@@ -1098,7 +1117,27 @@ async def refresh_group_supports(
     return {"message": f"已刷新 {count} 条助战数据", "count": count}
 
 
-def active_arena_for(source_user_id: int, platform: int):
+async def can_view_arena(arena, viewer_id):
+    if arena.user_id == viewer_id:
+        return True
+    from ..jjckiller.model import arena_manager
+
+    # Only an explicit group share grants non-owner access, and only while
+    # both users belong to that group and this exact monitor remains shared.
+    group_id = arena.group_id
+    if not group_id or arena_manager.jjc_info_group.get(group_id) is not arena:
+        return False
+    group = await connected_group(group_id)
+    if not group:
+        return False
+    viewer, owner = await asyncio.gather(
+        bot_member_info(group_id, viewer_id, group),
+        bot_member_info(group_id, arena.user_id, group),
+    )
+    return bool(viewer and owner and arena_manager.jjc_info_group.get(group_id) is arena)
+
+
+async def active_arena_for(source_user_id: int, platform: int, viewer_id: int):
     from ..jjckiller.model import arena_manager
 
     arena = arena_manager.get_owned_arena(source_user_id, platform)
@@ -1107,6 +1146,8 @@ def active_arena_for(source_user_id: int, platform: int):
             status.HTTP_409_CONFLICT,
             "这个场当前没有运行中的竞技场监控，请由账号所有者手动启动",
         )
+    if not await can_view_arena(arena, viewer_id):
+        raise HTTPException(403, "该监控未向你共享")
     return arena
 
 
@@ -1126,6 +1167,8 @@ async def arena_sources(token: CookieCache = Depends(verify_cookie)):
             own=True,
         )
     for arena in arena_manager.active_arenas():
+        if not await can_view_arena(arena, user_id):
+            continue
         accounts = await pcr_sqla.query_account(arena.user_id)
         account = next(
             (item for item in accounts if item.platform == arena.platform), None
@@ -1215,7 +1258,7 @@ async def arena_overview(
     token: CookieCache = Depends(verify_cookie),
 ):
     viewer_user_id = int(token.user_id)
-    arena = active_arena_for(source_user_id, platform)
+    arena = await active_arena_for(source_user_id, platform, int(token.user_id))
     account = next(
         (
             item
@@ -1273,7 +1316,7 @@ async def arena_rankings(
 ):
     if arena_type not in ("arena", "grand"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "无效竞技场类型")
-    arena = active_arena_for(source_user_id, platform)
+    arena = await active_arena_for(source_user_id, platform, int(token.user_id))
     async with game_action_locks[source_user_id]:
         try:
             ranking = (
@@ -1334,7 +1377,7 @@ async def arena_player_profile(
     platform: int = 0,
     token: CookieCache = Depends(verify_cookie),
 ):
-    arena = active_arena_for(source_user_id, platform)
+    arena = await active_arena_for(source_user_id, platform, int(token.user_id))
     async with game_action_locks[source_user_id]:
         try:
             profile = await arena.get_profile_by_cache(viewer_id)
@@ -1393,6 +1436,14 @@ async def set_notification_settings(
     return (await notification_setting_for(user_id)).dict()
 
 
+async def session_active(token):
+    try:
+        current = await verify_cookie(token.token)
+    except HTTPException:
+        return False
+    return current.user_id == token.user_id
+
+
 @api_app.get("/notifications/stream")
 async def notification_stream(token: CookieCache = Depends(verify_cookie)):
     user_id = int(token.user_id)
@@ -1404,6 +1455,8 @@ async def notification_stream(token: CookieCache = Depends(verify_cookie)):
         last_monitor_states: Dict[int, Tuple[bool, int]] = {}
         yield json.dumps({"type": "ready"})
         while True:
+            if not await session_active(token):
+                return
             preference = await notification_setting_for(user_id)
             if not preference.enabled:
                 return
@@ -1861,8 +1914,7 @@ async def clan_operations(group_id: int, token: CookieCache = Depends(verify_coo
     for account in accounts:
         if (
             account.user_id == user_id
-            or level >= ROLE_CHAIRMAN
-            or (account.allow_others or 0) >= 1
+            or (level >= ROLE_FOREMAN and (account.allow_others or 0) >= 1)
         ):
             usable_accounts.append(
                 OperationAccountInfo(
@@ -1933,13 +1985,12 @@ async def start_clan_monitor(
     )
     if not account:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "没有找到指定PCR账号")
-    if (
-        account_owner != operator_id
-        and level < ROLE_CHAIRMAN
-        and (account.allow_others or 0) < 1
-    ):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "该账号不允许工头触发")
     group = await connected_group(group_id)
+    if account_owner != operator_id:
+        if not group or not await bot_member_info(group_id, account_owner, group):
+            raise HTTPException(403, "仅可使用已核实的本群成员账号")
+        if (account.allow_others or 0) < 1:
+            raise HTTPException(403, "该账号未授权他人触发")
     if not group:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
     try:
@@ -1958,7 +2009,7 @@ async def start_clan_monitor(
         f"操作人 {operator_id}，监控账号 {account.name or account_owner}",
         f"/clans?group={group_id}&tab=operations",
     )
-    await anywhere_send(
+    await send_web_message(
         f"网页端已启动出刀监控，监控账号：{account.name or account_owner}",
         group_id,
         group["self_id"],
@@ -1982,7 +2033,7 @@ async def stop_clan_monitor(group_id: int, token: CookieCache = Depends(verify_c
         f"操作人 {operator_id}",
         f"/clans?group={group_id}&tab=operations",
     )
-    await anywhere_send("网页端已停止出刀监控", group_id)
+    await send_web_message("网页端已停止出刀监控", group_id)
     return {"message": "出刀监控已停止"}
 
 
@@ -1999,8 +2050,10 @@ async def urge_clan_members(
 
     today_records = await pcr_sqla.get_day_rcords(int(time.time()), group_id)
     report = await day_report(today_records, all_members)
-    await anywhere_send(cuidao(report), group_id)
-    return {"message": "催刀提醒已发送"}
+    sent = await send_web_message(cuidao(report), group_id)
+    if not sent:
+        raise HTTPException(503, "催刀提醒投递失败，请检查机器人连接")
+    return {"message": "催刀提醒已提交"}
 
 
 @api_app.delete("/groups/{group_id}/notices")
@@ -2016,8 +2069,7 @@ async def clear_clan_notices(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "无效通知类型")
     for item in types:
         await pcr_sqla.delete_notice(item, group_id)
-    notice_update_time[group_id] = int(time.time())
-    notice_versions[group_id] = notice_versions.get(group_id, 0) + 1
+    notice_changed(group_id)
     await publish_group_notification(
         group_id,
         "notice",
@@ -2076,8 +2128,7 @@ async def home_info(token: CookieCache = Depends(verify_cookie)):
     if pcr_user := (await pcr_sqla.query_account(user_id)):
         pcr_user = pcr_user[0]
         response.name = pcr_user.name
-    if groups := await pcr_sqla.get_member_group(user_id):
-        response.clan = [group.dict() for group in groups]
+    response.clan = await visible_clans(user_id)
     return response.dict()
 
 
@@ -2130,13 +2181,16 @@ async def dashboard_info(
 
     if subscribes := await pcr_sqla.get_notice(NoticeType.subscribe.value, group_id):
         for subscribe in subscribes:
-            response.boss[subscribe.boss - 1].subscribe += 1
+            if 1 <= subscribe.boss <= len(response.boss):
+                response.boss[subscribe.boss - 1].subscribe += 1
     if applies := await pcr_sqla.get_notice(NoticeType.apply.value, group_id):
         for apply in applies:
-            response.boss[apply.boss - 1].apply += 1
+            if 1 <= apply.boss <= len(response.boss):
+                response.boss[apply.boss - 1].apply += 1
     if trees := await pcr_sqla.get_notice(NoticeType.tree.value, group_id):
         for tree in trees:
-            response.boss[tree.boss - 1].tree += 1
+            if 1 <= tree.boss <= len(response.boss):
+                response.boss[tree.boss - 1].tree += 1
     response.day_num = await pcr_sqla.get_clan_day(group_id)
     return response.dict()
 
@@ -2182,8 +2236,8 @@ async def clan_report(
                 damage=member[3],
                 score=member[4],
                 dao=member[2],
-                damage_rate=f"{member[3]/all_damage*100:.2f}%",
-                score_rate=f"{member[4]/all_score*100:.2f}%",
+                damage_rate=f"{member[3]/(all_damage or 1)*100:.2f}%",
+                score_rate=f"{member[4]/(all_score or 1)*100:.2f}%",
             )
             for member in players
         ]
@@ -2203,16 +2257,18 @@ async def clan_report(
                 date=player.time,
                 boss=player.boss,
                 lap=player.lap,
-                dao_id=player.battle_log_id,
+                dao_id=player.public_id,
             )
             for player in info[::-1]
         ]
-    if pcr_user := (await pcr_sqla.query_account(user_id)):
-        pcr_user = pcr_user[0]
-        response.name = pcr_user.name
-        if info := await pcr_sqla.get_player_records(pcr_user.viewer_id, 5, group_id):
+    accounts = await pcr_sqla.query_account(user_id)
+    if accounts:
+        owned = [row for row in info or [] if any(account_owns_record(a, row) for a in accounts)]
+        owned.sort(key=lambda row: (row.time, row.id))
+        response.name = owned[-1].name if owned else accounts[0].name or ""
+        if owned:
             knife = 0
-            for dao in info:
+            for dao in owned:
                 knife += 1 if dao.flag == 0 else 0.5
                 response.me.append(
                     DaoInfo(
@@ -2229,7 +2285,7 @@ async def clan_report(
                         boss=dao.boss,
                         lap=dao.lap,
                         date=dao.time,
-                        dao_id=dao.battle_log_id,
+                        dao_id=dao.public_id,
                     )
                 )
         response.me = response.me[::-1]
@@ -2237,52 +2293,50 @@ async def clan_report(
 
 
 @api_app.post("/set_notice")
-async def set_notice(notice: NoticeCache, token: CookieCache = Depends(verify_cookie)):
+async def set_notice(notice: NoticeInput, token: CookieCache = Depends(verify_cookie)):
     user_id = int(token.user_id)
-    await require_group_role(int(notice.group_id), token)
-    notice.user_id = user_id
+    await require_group_role(notice.group_id, token)
     if notice.notice_type == NoticeType.sl.value:
-        if not await pcr_sqla.add_sl(
-            SLDao(group_id=notice.group_id, user_id=user_id, time=int(time.time()))
-        ):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "已经sl过了")
+        try:
+            result = await record_sl(
+                notice.group_id, user_id,
+                notice.boss if notice.sl_boss is None else notice.sl_boss,
+                legacy_web=notice.sl_boss is None,
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
     else:
-        await pcr_sqla.add_notice(notice)
-    notice_update_time[int(notice.group_id)] = int(time.time())
-    notice_versions[int(notice.group_id)] = notice_versions.get(int(notice.group_id), 0) + 1
-    await anywhere_send(
-        get_notice_msg(
-            notice.notice_type, user_id, notice.boss, notice.lap, notice.text
-        ),
-        group_id=notice.group_id,
-    )
+        validate_notice(notice)
+        await pcr_sqla.add_notice(NoticeCache(
+            group_id=notice.group_id, user_id=user_id, notice_type=notice.notice_type,
+            boss=notice.boss, lap=notice.lap, text=notice.text,
+        ))
+        notice_changed(notice.group_id)
+        result = "成功"
+    args = (notice.notice_type, user_id, notice.boss, notice.lap, notice.text)
+    await send_web_message(get_notice_msg(*args), notice.group_id)
     await publish_group_notification(
-        int(notice.group_id),
-        "notice",
-        "会战通知有更新",
-        get_notice_msg(notice.notice_type, user_id, notice.boss, notice.lap, notice.text),
-        f"/{notice.group_id}/noticetable",
+        notice.group_id, "notice", "会战通知有更新",
+        get_notice_msg(*args, plain=True), f"/{notice.group_id}/noticetable",
     )
-    return "成功"
+    return result
+
+
+def validate_notice(notice):
+    if notice.notice_type not in (0, 1, 2) or not 1 <= notice.boss <= 5:
+        raise HTTPException(422, "无效通知类型或王号")
 
 
 @api_app.post("/delete_notice")
-async def delete_notice(notice: NoticeCache, token: CookieCache = Depends(verify_cookie)):
+async def delete_notice(notice: NoticeInput, token: CookieCache = Depends(verify_cookie)):
     user_id = int(token.user_id)
     await require_group_role(int(notice.group_id), token)
-    notice.user_id = user_id
-    if notice.notice_type == NoticeType.sl.value:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "那你自己心里清楚")
-    else:
-        await pcr_sqla.delete_notice(
-            notice.notice_type,
-            notice.group_id,
-            notice.boss,
-            user_id=user_id,
-        )
-    notice_update_time[int(notice.group_id)] = int(time.time())
-    notice_versions[int(notice.group_id)] = notice_versions.get(int(notice.group_id), 0) + 1
-    await anywhere_send(
+    validate_notice(notice)
+    await pcr_sqla.delete_notice(
+        notice.notice_type, notice.group_id, notice.boss, user_id=user_id,
+    )
+    notice_changed(notice.group_id)
+    await send_web_message(
         cancel_notice_msg(notice.notice_type, user_id, notice.boss, user_id),
         group_id=notice.group_id,
     )
@@ -2290,7 +2344,7 @@ async def delete_notice(notice: NoticeCache, token: CookieCache = Depends(verify
         int(notice.group_id),
         "notice",
         "会战通知已取消",
-        cancel_notice_msg(notice.notice_type, user_id, notice.boss, user_id),
+        cancel_notice_msg(notice.notice_type, user_id, notice.boss, user_id, plain=True),
         f"/{notice.group_id}/noticetable",
     )
     return "取消成功"
@@ -2310,16 +2364,13 @@ async def delete_notice_special(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "只能删除自己的通知"
         )
-    await pcr_sqla.delete_notice(
-        notice.notice_type,
-        notice.group_id,
-        notice.boss,
-        user_id=notice.user_id,
-        lap=notice.lap,
-    )
-    notice_update_time[int(notice.group_id)] = int(time.time())
-    notice_versions[int(notice.group_id)] = notice_versions.get(int(notice.group_id), 0) + 1
-    await anywhere_send(
+    validate_notice(notice)
+    if not await pcr_sqla.delete_single_notice(
+        notice.notice_type, int(notice.group_id), notice.boss, notice.user_id, notice.lap, notice.id
+    ):
+        raise HTTPException(409, "通知已变更，请刷新后重试")
+    notice_changed(notice.group_id)
+    await send_web_message(
         cancel_notice_msg(
             notice.notice_type, notice.user_id, notice.boss, operator=user_id
         ),
@@ -2339,7 +2390,7 @@ def dashboard_state(group_id: int):
     # An entry or SL changes the board without creating a battle report.
     bosses = tuple((b.lap_num, b.current_hp, b.max_hp, b.fighter_num)
                    for b in clan.boss) if clan and clan.loop_check else ()
-    return (report_state(group_id), notice_update_time.get(group_id, 0),
+    return (report_state(group_id),
             notice_versions.get(group_id, 0), bosses, clan.rank if clan else 0)
 
 
@@ -2349,16 +2400,7 @@ async def renew_dashboard(
     token: CookieCache = Depends(verify_cookie),
     member=Depends(verify_group_access),
 ):
-    async def dashboard_generator():
-        previous = dashboard_state(group_id)
-        while True:
-            await asyncio.sleep(10)
-            current = dashboard_state(group_id)
-            if current != previous:
-                previous = current
-                yield json.dumps(await dashboard_info(group_id, token, member))
-
-    return EventSourceResponse(content=dashboard_generator())
+    return group_stream(group_id, token, dashboard_state, dashboard_info)
 
 
 @api_app.get("/{group_id}/renew_report")
@@ -2367,16 +2409,7 @@ async def renew_report(
     token: CookieCache = Depends(verify_cookie),
     member=Depends(verify_group_access),
 ):
-    async def report_generator():
-        previous = report_state(group_id)
-        while True:
-            await asyncio.sleep(10)
-            current = report_state(group_id)
-            if current != previous:
-                previous = current
-                yield json.dumps(await clan_report(group_id, token, member))
-
-    return EventSourceResponse(content=report_generator())
+    return group_stream(group_id, token, report_state, clan_report)
 
 
 @api_app.get("/{group_id}/renew_notice")
@@ -2385,35 +2418,45 @@ async def renew_notice(
     token: CookieCache = Depends(verify_cookie),
     member=Depends(verify_group_access),
 ):
-    async def notice_generator():
-        last_notice_time = int(time.time())
-        last_notice_version = notice_versions.get(group_id, 0)
+    return group_stream(group_id, token, lambda gid: notice_versions.get(gid, 0), clan_notice)
+
+
+def group_stream(group_id, token, state, render):
+    async def updates():
+        previous = state(group_id)
         while True:
             await asyncio.sleep(10)
-            update_timestamp = notice_update_time.get(group_id, 0)
-            current_notice_version = notice_versions.get(group_id, 0)
-            if (
-                update_timestamp > last_notice_time
-                or current_notice_version != last_notice_version
-            ):
-                yield json.dumps(await clan_notice(group_id, token, member))
-                last_notice_time = update_timestamp
-                last_notice_version = current_notice_version
+            if not await session_active(token):
+                return
+            current = state(group_id)
+            if current == previous:
+                continue
+            try:
+                member = await verify_group_access(group_id, token)
+            except HTTPException:
+                return
+            previous = current
+            yield json.dumps(await render(group_id, token, member))
 
-    return EventSourceResponse(content=notice_generator())
+    return EventSourceResponse(content=updates())
 
 
 @api_app.post("/correct_dao")
 async def correct_dao(correct: CorrectDaoInfo, token: CookieCache = Depends(verify_cookie)):
     user_id = int(token.user_id)
     group_level, _, _ = await require_group_role(correct.group_id, token)
-    record = await pcr_sqla.get_history(correct.dao_id, correct.group_id)
+    if correct.type not in ("完整刀", "尾刀", "补偿"):
+        raise HTTPException(422, "出刀类型无效")
+    try:
+        record = await pcr_sqla.get_history(correct.dao_id, correct.group_id)
+    except AmbiguousReport as exc:
+        raise HTTPException(409, str(exc)) from exc
     if not record:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "没有找到这条出刀记录")
     web_user = await pcr_sqla.web_query_user(user_id)
     accounts = await pcr_sqla.query_account(user_id)
     owns_record = any(
-        account.viewer_id == record.pcrid for account in (accounts or [])
+        account_owns_record(account, record) for account in (accounts or [])
     )
     is_admin = is_hoshino_superuser(user_id) or group_level >= ROLE_FOREMAN or (
         web_user is not None and (web_user.priority or 0) > 20
@@ -2423,9 +2466,9 @@ async def correct_dao(correct: CorrectDaoInfo, token: CookieCache = Depends(veri
     if await pcr_sqla.correct_dao(
         correct.dao_id,
         0 if correct.type == "完整刀" else 1 if correct.type == "尾刀" else 0.5,
-        correct.group_id,
+        correct.group_id, expected=record,
     ):
-        report_versions[correct.group_id] = report_versions.get(correct.group_id, 0) + 1
+        report_changed(correct.group_id)
         return "修改成功"
     else:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "请检查你输入了正确的出刀编号")
@@ -2437,6 +2480,7 @@ app = api_app
 @on_startup
 async def kanna_web():
     bot_access.bind_loop(asyncio.get_running_loop())
+    set_bot_dispatch(bot_access.on_bot_loop)
     web = threading.Thread(
         target=uvicorn.run,
         kwargs={

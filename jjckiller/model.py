@@ -4,7 +4,7 @@ from collections import defaultdict
 from itertools import product
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from hoshino.modules.priconne import chara
 from hoshino.util import pic2b64
@@ -12,7 +12,8 @@ from loguru import logger
 from nonebot import MessageSegment
 from PIL import Image
 
-from ..client import BaseClient, check_client
+from ..client import BaseClient
+from ..errorclass import is_session_error
 from ..client.common import UnitDataForView
 from ..database.dal import pcr_sqla
 from ..database.models import Account, ArenaSetting, GrandDefenceCache
@@ -359,7 +360,7 @@ class ArenaPool(PoolBase):
         *,
         shared: bool = False,
         replace: bool = True,
-    ) -> tuple[Arena, bool]:
+    ) -> Tuple[Arena, bool]:
         user_id = account.user_id
         async with self.monitor_locks[user_id]:
             current = arena_manager.get_owned_arena(user_id)
@@ -426,9 +427,9 @@ class ArenaPool(PoolBase):
                 return
             arena.error_count += 1
             logger.warning(f"竞技场{arena.user_id}轮询失败：{type(error).__name__}")
-            if not await check_client(arena.client):
+            if is_session_error(error):
                 if await self.stop_monitor(arena.user_id, expected=arena):
-                    await arena.notify("竞技场监控已退出", "当前账号被顶号，竞技场监控已退出")
+                    await arena.notify("竞技场监控已退出", "当前账号登录状态已失效，竞技场监控已退出")
         finally:
             if loop_num == arena.loop_num:
                 asyncio.create_task(self._queue_next_round(item, int(time.monotonic() - started)))

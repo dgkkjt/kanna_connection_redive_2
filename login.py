@@ -4,7 +4,7 @@ from re import finditer
 from typing import Dict, Tuple
 import httpx
 import traceback
-from hoshino import Service
+from hoshino import Service, priv
 from hoshino.typing import HoshinoBot, CQEvent
 from .client import (
     check_client,
@@ -27,7 +27,7 @@ sv_help = """
 （加好友私聊）
 【绑定账号+账号+密码】加号为空格 
 【渠绑定账号+login_id+token】加号为空格
-【台绑定账号+short_udid+udid_viewer_id】加号为空格
+【台绑定账号+short_udid+udid+viewer_id】加号为空格
 login_id和token群里有提取器
 short_udid、udid和viewer_id也有提取器
 【删除账号绑定】删除你的账号绑定
@@ -100,12 +100,18 @@ async def send_jjchelp(bot: HoshinoBot, ev: CQEvent):
 
 @sv.on_fullmatch("缓存运行群")
 async def resatrt_remind(bot: HoshinoBot, ev: CQEvent):
+    if not priv.check_priv(ev, priv.SUPERUSER):
+        await bot.send(ev, "仅限机器人超管操作")
+        return
     write_config(FilePath.run_group.value, run_group)
     await bot.send(ev, "成功")
 
 
 @sv.on_fullmatch("提醒掉线")
 async def offline_remind(bot: HoshinoBot, ev: CQEvent):
+    if not priv.check_priv(ev, priv.SUPERUSER):
+        await bot.send(ev, "仅限机器人超管操作")
+        return
     bot = get_bot()
     for gid in (group_dict := load_config(FilePath.run_group.value)):
         with contextlib.suppress(Exception):
@@ -120,6 +126,9 @@ async def offline_remind(bot: HoshinoBot, ev: CQEvent):
 
 @on_command("绑定账号")
 async def bind_support(session: NoticeSession):
+    if session.ctx.get("message_type") != "private":
+        await session.send("请仅在私聊中提交凭据。如已在群内发送，请撤回并更换密码或令牌。")
+        return
     content = session.ctx.message.extract_plain_text().split()
     qq_id = session.ctx.user_id
     if len(content) != 3:
@@ -154,6 +163,9 @@ async def bind_support(session: NoticeSession):
 
 @on_command("渠绑定账号")
 async def bind_support_qu(session: NoticeSession):
+    if session.ctx.get("message_type") != "private":
+        await session.send("请仅在私聊中提交凭据。如已在群内发送，请撤回并更换密码或令牌。")
+        return
     content = session.ctx.message.extract_plain_text().split()
     qq_id = session.ctx.user_id
     if len(content) == 3:
@@ -185,12 +197,15 @@ async def bind_support_qu(session: NoticeSession):
 
 @on_command("台绑定账号")
 async def bind_support_tw(session: NoticeSession):
+    if session.ctx.get("message_type") != "private":
+        await session.send("请仅在私聊中提交凭据。如已在群内发送，请撤回并更换密码或令牌。")
+        return
     content = session.ctx.message.extract_plain_text().split()
     qq_id = session.ctx.user_id
-    if len(content) >= 4:
-        short_udid = content[1]
-        udid = content[2]
-        view_id = int(content[3])
+    if len(content) != 4 or not content[3].isascii() or not content[3].isdigit() or len(content[3]) > 18:
+        await session.send("格式：台绑定账号 short_udid udid 游戏ID")
+        return
+    short_udid, udid, view_id = content[1], content[2], int(content[3])
     try:
         account = Account(
             user_id=qq_id,
