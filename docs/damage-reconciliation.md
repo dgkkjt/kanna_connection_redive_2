@@ -79,12 +79,7 @@ FROM recorddao WHERE group_id=619935706 AND lap=27 AND boss=5 ORDER BY time;
 
 群应用状态为 `0` 待应用、`1` 已完成、`-1` 歧义、冲突或等待超时。任务 `unresolved` 保留原因，不会修改伤害。后台日志只在完成、原因变化或过期时记录，服务异常限频为每分钟一次。
 
-测试命令：
-
-```bash
-python -m unittest discover -s tests -v
-python tests/benchmark_damage_reconciliation.py
-```
+## 历史基准结果
 
 测试在临时 SQLite 文件中运行，不登录游戏、不写生产库。基准覆盖 1、10、50 个不同群/公会，包含每页 100 条五角色战报的真实 Pydantic 解析，以及监控提交、缓存采集开销。它衡量前台局部处理成本，不包含真实网络、后台 SQLite 负载或生产端到端延迟；跟踪 Python 内存也不能替代整进程 RSS 验收。
 
