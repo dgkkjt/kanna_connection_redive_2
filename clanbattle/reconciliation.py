@@ -21,6 +21,7 @@ from ..client.response import (
 from ..database.dal import pcr_sqla
 from ..database.reconciliation import ReconciliationStore, encode
 from ..util.auto_boss import clan_boss_info
+from .updates import report_changed
 
 
 def realm_for(client):
@@ -250,6 +251,8 @@ class ReconciliationCoordinator:
         applied = await self.store.apply_one(now)
         if applied:
             if applied["applied"] == 1:
+                # A restored job can finish before this group starts a monitor.
+                report_changed(applied["group_id"])
                 with self._guard:
                     clan = self._groups.get(applied["group_id"])
                     if clan:

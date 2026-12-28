@@ -333,7 +333,7 @@ async def issl(bot: HoshinoBot, ev: CQEvent, qq_id: int):
 @check_priv_adimin()
 async def climbtree(bot: HoshinoBot, ev: CQEvent, qq_id: int):
     match: re.Match = ev["match"]
-    boss = match[2]
+    boss = int(match[2])
     text = match[3] or " "
     await pcr_sqla.add_notice(
         NoticeCache(
@@ -373,7 +373,7 @@ async def checktree(bot: HoshinoBot, ev: CQEvent):
 async def apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
 
     match: re.Match = ev["match"]
-    boss = match[1]
+    boss = int(match[1])
     text = match[2] or ""
     now = time.time()
     await pcr_sqla.add_notice(
@@ -389,7 +389,7 @@ async def apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
     await bot.send(ev, "申请成功", at_sender=True)
     msg = ""
     apply_info = await pcr_sqla.get_notice(
-        NoticeType.apply.value, ev.group_id, int(boss)
+        NoticeType.apply.value, ev.group_id, boss
     )
     msg += f"========={boss}王=========\n"
     msg += f"当前有{len(apply_info)}人申请挑战boss\n"

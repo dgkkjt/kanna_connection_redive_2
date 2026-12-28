@@ -30,7 +30,7 @@ sv_help = """
 【台绑定账号+short_udid+udid+viewer_id】加号为空格
 login_id和token群里有提取器
 short_udid、udid和viewer_id也有提取器
-【删除账号绑定】删除你的账号绑定
+【删除绑定】删除你的账号绑定
 """
 
 sv = Service("你只需要好好出刀", help_=sv_help, visible=True)

@@ -4,6 +4,19 @@ import asyncio
 import time
 
 
+async def authorized_notifications(events, user_id, can_receive):
+    """Check live membership once per group with pending events in this poll."""
+    allowed = {}
+    for event in events:
+        group_id = event["group_id"]
+        if group_id is not None:
+            if group_id not in allowed:
+                allowed[group_id] = await can_receive(group_id, user_id)
+            if not allowed[group_id]:
+                continue
+        yield event
+
+
 class BotAccess:
     def __init__(self, get_bot, get_self_ids, multicq_send, logger, monitor_bot=None):
         self.get_bot = get_bot

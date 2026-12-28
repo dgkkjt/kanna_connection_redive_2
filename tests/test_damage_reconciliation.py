@@ -380,6 +380,22 @@ class SchedulerTests(StoreFixture):
         self.assertEqual(len(self.calls), 4)
         self.assertTrue(all(b[0] - a[0] >= 30 for a, b in zip(self.calls, self.calls[1:])))
 
+    async def test_restored_job_notifies_even_without_a_monitor(self):
+        updates = importlib.import_module(PACKAGE + ".clanbattle.updates")
+        store = AsyncMock()
+        store.due.return_value = None
+        store.apply_one.side_effect = [
+            {"group_id": 123, "applied": 1},
+            {"group_id": 123, "applied": -1, "job_key": "missing"},
+        ]
+        worker = reconciliation.ReconciliationCoordinator(store, clock=lambda: self.fake_now)
+        with patch.object(updates, "report_versions", {}):
+            await worker.tick()
+            version = updates.report_versions[123]
+            self.fake_now += 30
+            await worker.tick()
+            self.assertEqual(updates.report_versions, {123: version})
+
     async def test_probe_then_read_latest_pages_first(self):
         pages = []
         original = self.client.reconciliation_call
@@ -885,8 +901,9 @@ class AccountAndBattleTests(unittest.IsolatedAsyncioTestCase):
     async def test_stale_notice_and_invalid_boss(self):
         def notice(boss):
             return models.NoticeCache(group_id=1, notice_type=0, user_id=2, boss=boss, lap=3, text="")
-        with self.assertRaises(ValueError):
-            await self.db.add_notice(notice(0))
+        for invalid in (0, 6, "3", True, None):
+            with self.subTest(boss=invalid), self.assertRaises(ValueError):
+                await self.db.add_notice(notice(invalid))
         await self.db.add_notice(notice(5))
         self.assertFalse(await self.db.delete_single_notice(0, 1, 5, 2, 0))
         self.assertFalse(await self.db.delete_single_notice(0, 1, 5, 2, 3, notice_id=999))

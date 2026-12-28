@@ -57,7 +57,7 @@ from nonebot import get_bot
 from hoshino import get_self_ids
 from hoshino.config import SUPERUSERS
 from ... import multicq_send
-from .bot_access import BotAccess
+from .bot_access import BotAccess, authorized_notifications
 
 from sse_starlette.sse import EventSourceResponse
 
@@ -126,10 +126,10 @@ async def connected_group(group_id: int, details: bool = False) -> Optional[dict
 
 
 async def bot_member_info(group_id: int, user_id: int, group=None) -> Optional[dict]:
-    group = group or await connected_group(group_id)
-    if not group:
-        return None
     try:
+        group = group or await connected_group(group_id)
+        if not group:
+            return None
         return await bot_access.read(
             "get_group_member_info",
             self_id=group["self_id"],
@@ -222,6 +222,11 @@ async def send_web_message(msg, group_id, self_id=None):
     return await bot_access.on_bot_loop(lambda: anywhere_send(msg, group_id, self_id))
 
 
+async def can_receive_group_notification(group_id: int, user_id: int) -> bool:
+    # Local records alone cannot confirm membership when the Bot is offline.
+    return is_hoshino_superuser(user_id) or bool(await bot_member_info(group_id, user_id))
+
+
 @best_effort_notification
 async def publish_group_notification(
     group_id: int,
@@ -240,7 +245,7 @@ async def publish_group_notification(
                 or event_type not in parse_json_list(setting.event_types, [])):
             continue
         try:
-            if (await effective_group_role(group_id, setting.user_id))[0] < ROLE_EMPLOYEE:
+            if not await can_receive_group_notification(group_id, setting.user_id):
                 continue
             await pcr_sqla.web_add_notification_event(WebNotificationEvent(
                 user_id=setting.user_id, group_id=group_id, event_type=event_type,
@@ -1451,7 +1456,7 @@ async def notification_stream(token: CookieCache = Depends(verify_cookie)):
     async def notification_generator():
         latest = await pcr_sqla.web_notification_inbox(user_id, limit=1)
         last_event_id = latest[0].id if latest else 0
-        last_report_times: Dict[int, int] = {}
+        last_reports: Dict[int, Tuple[int, int]] = {}
         last_monitor_states: Dict[int, Tuple[bool, int]] = {}
         yield json.dumps({"type": "ready"})
         while True:
@@ -1464,6 +1469,7 @@ async def notification_stream(token: CookieCache = Depends(verify_cookie)):
             selected_types = set(preference.event_types)
             quiet = is_quiet_time(preference.quiet_start, preference.quiet_end)
 
+            pending = []
             events = await pcr_sqla.web_list_notification_events(
                 user_id, after_id=last_event_id
             )
@@ -1473,7 +1479,7 @@ async def notification_stream(token: CookieCache = Depends(verify_cookie)):
                     continue
                 if event.group_id and event.group_id not in selected_group_ids:
                     continue
-                yield json.dumps(
+                pending.append(
                     {
                         "id": event.id,
                         "type": event.event_type,
@@ -1481,29 +1487,28 @@ async def notification_stream(token: CookieCache = Depends(verify_cookie)):
                         "title": event.title,
                         "body": event.body,
                         "url": event.url,
-                    },
-                    ensure_ascii=False,
+                    }
                 )
 
             if not quiet:
                 for group_id in selected_group_ids:
                     clan_info = clanbattle_info.get(group_id)
-                    if "report" in selected_types and clan_info:
-                        current_report_time = int(clan_info.dao_update_time or 0)
-                        previous_report_time = last_report_times.setdefault(
-                            group_id, current_report_time
+                    if "report" in selected_types:
+                        current = (
+                            report_versions.get(group_id, 0),
+                            int(clan_info.dao_update_time or 0) if clan_info else 0,
                         )
-                        if current_report_time > previous_report_time:
-                            last_report_times[group_id] = current_report_time
-                            yield json.dumps(
+                        previous = last_reports.setdefault(group_id, current)
+                        if current != previous:
+                            last_reports[group_id] = current
+                            pending.append(
                                 {
                                     "type": "report",
                                     "group_id": group_id,
                                     "title": "会战战报已更新",
                                     "body": "战报数据已更新",
                                     "url": f"/{group_id}/reporttable",
-                                },
-                                ensure_ascii=False,
+                                }
                             )
                     if "monitor" in selected_types:
                         running = bool(clan_info and clan_info.loop_check)
@@ -1514,16 +1519,19 @@ async def notification_stream(token: CookieCache = Depends(verify_cookie)):
                         )
                         if current_state != previous_state:
                             last_monitor_states[group_id] = current_state
-                            yield json.dumps(
+                            pending.append(
                                 {
                                     "type": "monitor",
                                     "group_id": group_id,
                                     "title": "会战监控状态变化",
                                     "body": "监控已启动" if running else "监控已停止",
                                     "url": f"/clans?group={group_id}&tab=operations",
-                                },
-                                ensure_ascii=False,
+                                }
                             )
+            async for event in authorized_notifications(
+                pending, user_id, can_receive_group_notification
+            ):
+                yield json.dumps(event, ensure_ascii=False)
             await asyncio.sleep(3)
 
     return EventSourceResponse(content=notification_generator())
@@ -1911,10 +1919,15 @@ async def clan_operations(group_id: int, token: CookieCache = Depends(verify_coo
         [member.user_id for member in local_members]
     )
     usable_accounts = []
+    live_ids = set()
+    if level >= ROLE_FOREMAN and any(
+        a.user_id != user_id and (a.allow_others or 0) >= 1 for a in accounts
+    ):
+        members, _ = await live_group_members(group_id)
+        live_ids = {int(m["user_id"]) for m in members if m.get("user_id")}
     for account in accounts:
-        if (
-            account.user_id == user_id
-            or (level >= ROLE_FOREMAN and (account.allow_others or 0) >= 1)
+        if account.user_id == user_id or (
+            account.user_id in live_ids and (account.allow_others or 0) >= 1
         ):
             usable_accounts.append(
                 OperationAccountInfo(
@@ -1986,13 +1999,13 @@ async def start_clan_monitor(
     if not account:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "没有找到指定PCR账号")
     group = await connected_group(group_id)
+    if not group:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
     if account_owner != operator_id:
-        if not group or not await bot_member_info(group_id, account_owner, group):
+        if not await bot_member_info(group_id, account_owner, group):
             raise HTTPException(403, "仅可使用已核实的本群成员账号")
         if (account.allow_others or 0) < 1:
             raise HTTPException(403, "该账号未授权他人触发")
-    if not group:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
     try:
         loop_num = await bot_access.on_bot_loop(
             lambda: clanbattle_pool.start_monitor(group_id, account, group["self_id"]),

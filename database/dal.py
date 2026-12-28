@@ -471,7 +471,8 @@ class SQALA:
             return result.rowcount > 0
 
     async def add_notice(self, notice: NoticeCache):
-        if notice.notice_type not in (0, 1, 2) or not 1 <= notice.boss <= 5:
+        if (notice.notice_type not in (0, 1, 2) or type(notice.boss) is not int
+                or not 1 <= notice.boss <= 5):
             raise ValueError("无效通知类型或王号")
         async with self.async_session() as session:
             async with session.begin():
