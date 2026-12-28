@@ -519,15 +519,21 @@ class PrioritizedQueryItem(PrioritizedQueryItemBase):
     data: ClanbattleItem
 
 
+class MonitorAlreadyRunning(Exception):
+    pass
+
+
 class ClanBattlePool(PoolBase):
     def __init__(self, max_num: int) -> None:
         super().__init__(max_num)
         self.monitors: Dict[int, ClanBattle] = {}
         self.monitor_locks = defaultdict(asyncio.Lock)
 
-    async def start_monitor(self, group_id: int, account: Account, bot_id: int) -> int:
+    async def start_monitor(self, group_id: int, account: Account, bot_id: int, *, replace=True) -> int:
         async with self.monitor_locks[group_id]:
             current = self.monitors.get(group_id)
+            if not replace and current and current.loop_check:
+                raise MonitorAlreadyRunning
             monitor = ClanBattle(group_id)
             if current:
                 monitor.loop_num = current.loop_num

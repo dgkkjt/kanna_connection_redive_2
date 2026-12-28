@@ -28,7 +28,7 @@ from ..clanbattle import (
 from ..util.auto_boss import clan_boss_info
 from ..clanbattle.base import clanbattle_report, cuidao
 from ..database.dal import CookieCache, AmbiguousReport, pcr_sqla
-from ..clanbattle.model import account_owns_record
+from ..clanbattle.model import MonitorAlreadyRunning, account_owns_record
 from ..clanbattle.updates import notice_changed, notice_versions, report_changed, report_versions
 from ..database.models import (
     Account,
@@ -1914,19 +1914,23 @@ async def update_clan_member_role(
 async def clan_operations(group_id: int, token: CookieCache = Depends(verify_cookie)):
     user_id = int(token.user_id)
     level, _, _ = await require_group_role(group_id, token)
-    local_members = await pcr_sqla.get_group_member(group_id)
-    accounts = await pcr_sqla.query_accounts_by_users(
-        [member.user_id for member in local_members]
-    )
+    superuser = is_hoshino_superuser(user_id)
+    if level < ROLE_FOREMAN:
+        accounts = await pcr_sqla.query_account(user_id)
+    else:
+        local_members = await pcr_sqla.get_group_member(group_id)
+        # Include the operator even if the local roster has not been synced.
+        owners = {member.user_id for member in local_members} | {user_id}
+        accounts = await pcr_sqla.query_accounts_by_users(sorted(owners))
     usable_accounts = []
     live_ids = set()
-    if level >= ROLE_FOREMAN and any(
+    if not superuser and level >= ROLE_FOREMAN and any(
         a.user_id != user_id and (a.allow_others or 0) >= 1 for a in accounts
     ):
         members, _ = await live_group_members(group_id)
         live_ids = {int(m["user_id"]) for m in members if m.get("user_id")}
     for account in accounts:
-        if account.user_id == user_id or (
+        if superuser or account.user_id == user_id or (
             account.user_id in live_ids and (account.allow_others or 0) >= 1
         ):
             usable_accounts.append(
@@ -1950,6 +1954,8 @@ async def clan_operations(group_id: int, token: CookieCache = Depends(verify_coo
         role=role_name(level),
         role_level=level,
         can_operate=level >= ROLE_FOREMAN,
+        can_start_monitor=bool(usable_accounts) or superuser,
+        can_use_any_account=superuser,
         monitor=MonitorStateInfo(
             running=bool(current and current.loop_check),
             operator_id=getattr(current, "user_id", None) if current else None,
@@ -1986,8 +1992,11 @@ async def start_clan_monitor(
     _: bool = Depends(require_game_login_confirmation),
 ):
     operator_id = int(token.user_id)
-    level, _, _ = await require_group_role(group_id, token, ROLE_FOREMAN)
+    level, _, _ = await require_group_role(group_id, token)
     account_owner = form.account_user_id or operator_id
+    borrowing = account_owner != operator_id
+    if borrowing and level < ROLE_FOREMAN:
+        raise HTTPException(403, "普通成员只能用本人的账号启动监控")
     account = next(
         (
             item
@@ -2001,16 +2010,20 @@ async def start_clan_monitor(
     group = await connected_group(group_id)
     if not group:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
-    if account_owner != operator_id:
-        if not await bot_member_info(group_id, account_owner, group):
-            raise HTTPException(403, "仅可使用已核实的本群成员账号")
+    if borrowing and not is_hoshino_superuser(operator_id):
         if (account.allow_others or 0) < 1:
             raise HTTPException(403, "该账号未授权他人触发")
+        if not await bot_member_info(group_id, account_owner, group):
+            raise HTTPException(403, "仅可使用已核实的本群成员账号")
     try:
         loop_num = await bot_access.on_bot_loop(
-            lambda: clanbattle_pool.start_monitor(group_id, account, group["self_id"]),
+            lambda: clanbattle_pool.start_monitor(
+                group_id, account, group["self_id"], replace=level >= ROLE_FOREMAN
+            ),
             timeout=120,
         )
+    except MonitorAlreadyRunning as error:
+        raise HTTPException(409, "本群已有运行中的监控，请刷新页面") from error
     except Exception as error:
         logger.warning(f"会战群{group_id}启动失败：{type(error).__name__}")
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "监控启动失败，请检查绑定账号后重试。") from error

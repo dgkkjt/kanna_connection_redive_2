@@ -747,6 +747,19 @@ class MonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.args[0] for c in clan.general_single_record.await_args_list], [new, new])
         self.assertEqual(len(clan.notice_dao), 1)
 
+    async def test_start_without_replace_does_not_log_in_over_an_active_monitor(self):
+        module = self.monitor_module
+        pool = module.ClanBattlePool(1)
+        active = module.ClanBattle(2)
+        active.loop_check = active.loop_num = 1
+        pool.monitors[2] = active
+        with patch.object(module, "query", AsyncMock()) as login:
+            with self.assertRaises(module.MonitorAlreadyRunning):
+                await pool.start_monitor(2, S(user_id=9), 10, replace=False)
+            login.assert_not_awaited()
+        self.assertIs(pool.monitors[2], active)
+        self.assertEqual(active.loop_num, 1)
+
     async def test_monitor_replacement_rejects_stale_poll_and_restores_active_lap(self):
         module = self.monitor_module
         pool = module.ClanBattlePool(1)

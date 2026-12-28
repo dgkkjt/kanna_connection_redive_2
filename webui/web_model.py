@@ -235,8 +235,8 @@ class ClanManagementResponse(BaseModel):
 
 
 class MonitorStartForm(BaseModel):
-    account_user_id: Optional[int] = None
-    platform: int = 0
+    account_user_id: Optional[int] = Field(default=None, gt=0, le=2**63 - 1)
+    platform: int = Field(default=0, ge=0, le=2)
 
 
 class MonitorStateInfo(BaseModel):
@@ -271,6 +271,8 @@ class ClanOperationsResponse(BaseModel):
     role: str = "员工"
     role_level: int = 1
     can_operate: bool = False
+    can_start_monitor: bool = False
+    can_use_any_account: bool = False
     monitor: MonitorStateInfo = Field(default_factory=MonitorStateInfo)
     accounts: List[OperationAccountInfo] = Field(default_factory=list)
     kpis: List[KpiInfo] = Field(default_factory=list)
