@@ -1997,6 +1997,13 @@ async def start_clan_monitor(
     borrowing = account_owner != operator_id
     if borrowing and level < ROLE_FOREMAN:
         raise HTTPException(403, "普通成员只能用本人的账号启动监控")
+    group = await connected_group(group_id)
+    if not group:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
+    # Check membership before looking up another user's bindings or access level.
+    require_owner_access = borrowing and not is_hoshino_superuser(operator_id)
+    if require_owner_access and not await bot_member_info(group_id, account_owner, group):
+        raise HTTPException(403, "仅可使用已核实的本群成员账号")
     account = next(
         (
             item
@@ -2007,14 +2014,8 @@ async def start_clan_monitor(
     )
     if not account:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "没有找到指定PCR账号")
-    group = await connected_group(group_id)
-    if not group:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "机器人未连接该群")
-    if borrowing and not is_hoshino_superuser(operator_id):
-        if (account.allow_others or 0) < 1:
-            raise HTTPException(403, "该账号未授权他人触发")
-        if not await bot_member_info(group_id, account_owner, group):
-            raise HTTPException(403, "仅可使用已核实的本群成员账号")
+    if require_owner_access and (account.allow_others or 0) < 1:
+        raise HTTPException(403, "该账号未授权他人触发")
     try:
         loop_num = await bot_access.on_bot_loop(
             lambda: clanbattle_pool.start_monitor(
