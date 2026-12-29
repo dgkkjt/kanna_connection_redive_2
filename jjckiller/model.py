@@ -426,7 +426,7 @@ class ArenaPool(PoolBase):
                 return
             arena.error_count += 1
             logger.warning(f"竞技场{arena.user_id}轮询失败：{type(error).__name__}")
-            if not await check_client(arena.client):
+            if not await check_client(arena.client, retry_delay=1):
                 if await self.stop_monitor(arena.user_id, expected=arena):
                     await arena.notify("竞技场监控已退出", "当前账号被顶号，竞技场监控已退出")
         finally:

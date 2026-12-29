@@ -597,7 +597,7 @@ class ClanBattlePool(PoolBase):
                 return
             clan_info.error_count += 1
             logger.warning(f"会战群{clan_info.group_id}轮询失败：{type(error).__name__}")
-            if not await check_client(clan_info.client):
+            if not await check_client(clan_info.client, retry_delay=1):
                 if await self.stop_monitor(clan_info.group_id, expected=clan_info):
                     await anywhere_send(
                         "当前账号被顶号，出刀监控已退出", clan_info.group_id, clan_info.bot_id

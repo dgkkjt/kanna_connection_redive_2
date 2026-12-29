@@ -1,3 +1,6 @@
+import asyncio
+from typing import Optional
+
 from ..errorclass import NeedReLoginError
 
 from .apiclient import BCRClient as pcrclient
@@ -9,8 +12,12 @@ from .request import *
 from .response import LoadIndexResponse
 
 
-async def check_client(client: BaseClient) -> LoadIndexResponse:
-    for _ in range(3):
+async def check_client(
+    client: BaseClient, *, retry_delay: float = 0
+) -> Optional[LoadIndexResponse]:
+    for attempt in range(3):
+        if attempt and retry_delay > 0:
+            await asyncio.sleep(retry_delay)
         try:
             return await client.load_index()
         except NeedReLoginError:
