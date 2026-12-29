@@ -12,8 +12,7 @@ from loguru import logger
 from nonebot import MessageSegment
 from PIL import Image
 
-from ..client import BaseClient
-from ..errorclass import is_session_error
+from ..client import BaseClient, check_client
 from ..client.common import UnitDataForView
 from ..database.dal import pcr_sqla
 from ..database.models import Account, ArenaSetting, GrandDefenceCache
@@ -427,9 +426,9 @@ class ArenaPool(PoolBase):
                 return
             arena.error_count += 1
             logger.warning(f"竞技场{arena.user_id}轮询失败：{type(error).__name__}")
-            if is_session_error(error):
+            if not await check_client(arena.client):
                 if await self.stop_monitor(arena.user_id, expected=arena):
-                    await arena.notify("竞技场监控已退出", "当前账号登录状态已失效，竞技场监控已退出")
+                    await arena.notify("竞技场监控已退出", "当前账号被顶号，竞技场监控已退出")
         finally:
             if loop_num == arena.loop_num:
                 asyncio.create_task(self._queue_next_round(item, int(time.monotonic() - started)))

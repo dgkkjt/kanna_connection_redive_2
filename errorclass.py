@@ -84,11 +84,3 @@ class NoneResponseError(Exception):
 
 class CancelledError(Exception):
     pass
-
-
-def is_session_error(error):
-    """Only an explicit session rejection warrants stopping a running monitor."""
-    return isinstance(error, (NeedReLoginError, NeedRefreshError)) or (
-        isinstance(error, ApiException)
-        and error.result_code == CuteResultCode.API_RESULT_SESSION_ERROR
-    )

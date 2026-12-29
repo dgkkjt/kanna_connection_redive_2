@@ -11,6 +11,7 @@ from ..basedata import ItemID, NoticeType, stage_dict
 from ..client import (
     BaseClient,
     LoadIndexResponse,
+    check_client,
 )
 from ..client.base import CrossLoopLock
 from ..client.response import (
@@ -20,7 +21,7 @@ from ..client.response import (
 )
 from ..database.dal import pcr_sqla
 from ..database.models import Account, RecordDao
-from ..errorclass import CancelledError, is_session_error
+from ..errorclass import CancelledError
 from ..login import query, run_group
 from ..util.task_pool import PoolBase, PrioritizedQueryItemBase
 from ..util.tools import anywhere_send
@@ -596,10 +597,10 @@ class ClanBattlePool(PoolBase):
                 return
             clan_info.error_count += 1
             logger.warning(f"会战群{clan_info.group_id}轮询失败：{type(error).__name__}")
-            if is_session_error(error):
+            if not await check_client(clan_info.client):
                 if await self.stop_monitor(clan_info.group_id, expected=clan_info):
                     await anywhere_send(
-                        "当前账号登录状态已失效，出刀监控已退出", clan_info.group_id, clan_info.bot_id
+                        "当前账号被顶号，出刀监控已退出", clan_info.group_id, clan_info.bot_id
                     )
         finally:
             if loop_num == clan_info.loop_num:
@@ -608,10 +609,7 @@ class ClanBattlePool(PoolBase):
 
     async def _queue_next_round(self, item: PrioritizedQueryItem, elapsed: int):
         clan_info = item.data.clan_info
-        if clan_info.error_count >= 3:
-            await asyncio.sleep(min(120, 10 * clan_info.error_count))
-        else:
-            await self.auto_sleep(elapsed, True, f"会战群{clan_info.group_id}")
+        await self.auto_sleep(elapsed, True, f"会战群{clan_info.group_id}")
         if item.data.loop_num == clan_info.loop_num:
             await self.add_task(item)
 
